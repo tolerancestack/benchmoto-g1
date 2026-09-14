@@ -1,0 +1,12 @@
+# OS / editor cruft
+.DS_Store
+*.swp
+*~
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# CircuitPython runtime images (download from circuitpython.org)
+*.uf2
+*.bin

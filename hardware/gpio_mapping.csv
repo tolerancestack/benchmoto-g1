@@ -1,0 +1,42 @@
+Pad,Module_Pin,GPIO,Net,Function,Notes
+1,GND,—,GND,Ground,—
+2,3V3,—,3V3+,3.3V Supply,From AP2112K LDO (U7) off VSYS
+3,EN,—,(local),Enable/Reset,10k pull-up + 1uF RC. Rev2 adds an EN-to-GND reset button
+4,IO4,GPIO4,B0,RGB Blue bit 0 (LSB),"Dropped in RGB565 (5/6/5) mode - MUST be driven LOW, ST7701S has internal pull-ups"
+5,IO5,GPIO5,B1,RGB Blue bit 1,—
+6,IO6,GPIO6,B2,RGB Blue bit 2,—
+7,IO7,GPIO7,B3,RGB Blue bit 3,—
+8,IO15,GPIO15,B4,RGB Blue bit 4,—
+9,IO16,GPIO16,B5,RGB Blue bit 5 (MSB),—
+10,IO17,GPIO17,SDA,I2C data,"Shared: BMP388 0x76 + LIS3MDL 0x1C + PI4IOE5V6408 0x43. 4.7k pull-up"
+11,IO18,GPIO18,SCL,I2C clock,"4.7k pull-up. NOTE busio.I2C(scl, sda) takes SCL first"
+12,IO8,GPIO8,VBAT_SENSE,Battery ADC,"100k/100k divider. ADC1_CH7. Discard first ~64 samples (init glitch) or hold AnalogIn open"
+13,IO19,GPIO19,D-,USB D-,Native USB (fixed function)
+14,IO20,GPIO20,D+,USB D+,Native USB (fixed function)
+15,IO3,GPIO3,G0,RGB Green bit 0 (LSB),Strapping pin (JTAG select). 10k pull-up fitted
+16,IO46,GPIO46,G1,RGB Green bit 1,"Strapping pin. 4.7k pull-DOWN fitted (R20). Must be low at reset for ROM download mode; ST7701S pulls it high otherwise"
+17,IO9,GPIO9,G2,RGB Green bit 2,—
+18,IO10,GPIO10,G3,RGB Green bit 3,—
+19,IO11,GPIO11,G4,RGB Green bit 4,—
+20,IO12,GPIO12,G5,RGB Green bit 5 (MSB),—
+21,IO13,GPIO13,R0,RGB Red bit 0 (LSB),"Dropped in RGB565 mode - MUST be driven LOW. Reclaimable as a spare GPIO (RTC-capable)"
+22,IO14,GPIO14,R1,RGB Red bit 1,—
+23,IO21,GPIO21,R2,RGB Red bit 2,—
+24,IO47,GPIO47,R3,RGB Red bit 3,—
+25,IO48,GPIO48,R4,RGB Red bit 4,—
+26,IO45,GPIO45,R5,RGB Red bit 5 (MSB),"Strapping pin (VDD_SPI). 4.7k pull-DOWN REQUIRED - ST7701S internal pull-up otherwise selects 1.8V flash and the chip will not boot with the display attached"
+27,IO0,GPIO0,USR_BTN1,User button 1,"Also the BOOT strapping pin. 10k pull-up (R18). Doubles as deep-sleep wake"
+28,IO35,GPIO35,—,RESERVED,Octal PSRAM (in-package) - NOT available
+29,IO36,GPIO36,—,RESERVED,Octal PSRAM (in-package) - NOT available
+30,IO37,GPIO37,—,RESERVED,Octal PSRAM (in-package) - NOT available
+31,IO38,GPIO38,MCU_TX,GPS UART TX,MCU TX -> LC76G RX. 115200 baud (NOT 9600)
+32,IO39,GPIO39,MCU_RX,GPS UART RX,MCU RX <- LC76G TX
+33,IO40,GPIO40,USR_BTN0,User button 0,"10k pull-up, active low, 100nF debounce"
+34,IO41,GPIO41,HS,RGB HSYNC,—
+35,IO42,GPIO42,VS,RGB VSYNC,—
+36,RXD0,GPIO44,BACKLIGHT_CTRL,Backlight PWM,"LEDC PWM -> TPS61169 CTRL. Combined enable+dimming, needs 5k-100k Hz (use 25k). Flickers below ~20% duty - firmware floor. NOTE pad 36 = GPIO44, not GPIO43"
+37,TXD0,GPIO43,KEEP,Power-latch hold,"Drives Q4 gate to hold the latch on. NOTE pad 37 = GPIO43, not GPIO44. GPIO43 default function is U0TXD which idles HIGH - see errata in README"
+38,IO2,GPIO2,DE,RGB Data Enable,—
+39,IO1,GPIO1,PCLK,RGB Pixel clock,"Firmware runs 9 MHz (not 18) to reduce LCD DMA starvation - see errata"
+40,GND,—,GND,Ground,—
+41,GND,—,GND,Ground,—

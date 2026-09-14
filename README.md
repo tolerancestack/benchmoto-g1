@@ -1,0 +1,162 @@
+# BenchMoto G1
+
+Open-source GPS instrument in a 63mm round puck. ESP32-S3, 2.1" sunlight-readable
+480×480 display, GPS, barometer, magnetometer. Battery powered, magnetic tank mount.
+Runs CircuitPython.
+
+**▶ Demo video:** https://youtu.be/wC2YSeoY7uA
+
+**PCB design files (schematic, PCB, BOM, gerbers):** [ADD OSHWLAB PROJECT LINK]
+**Enclosure on Printables:** [ADD PRINTABLES LINK]
+
+---
+
+## What's in this repo
+
+This repo holds the **firmware** and the **enclosure STLs**. The PCBA design lives on
+OSHWLab (link above), which is the canonical source for the schematic, PCB layout, BOM
+and gerbers — always current, and viewable without EasyEDA installed.
+
+```
+firmware/           CircuitPython firmware (MIT)
+  code.py           entry point — deploy to CIRCUITPY as code.py
+  benchmoto_g1_display.py   display init, backlight, VBAT sampler, IO expander
+  g1_validation.py  GPSParser, LIS3MDL, BMP388 drivers
+  gauge_pages.py    the five UI pages
+  gauge_renderer.py dial / needle / readout primitives
+  g1_persist.py     NVM persistence (units, trip, mag cal)
+  dials/            dial face bitmaps (swap these to restyle the gauge)
+hardware/
+  gpio_mapping.csv  authoritative pin map — read this before writing firmware
+  3D/               enclosure STLs
+```
+
+## Building one
+
+**PCBA** — order from the OSHWLab project. Single-sided SMT, 4-layer, round.
+
+**Non-PCBA parts:**
+
+| Part | Qty | Spec |
+|---|---|---|
+| Display | 1 | Newhaven NHD-2.1-480480AF-ASXP |
+| GPS antenna | 1 | Adafruit 2461 — 15mm passive ceramic patch, uFL |
+| Battery | 1 | 103450 1S LiPo, 2000mAh |
+| Heat-set inserts | 6 | M2 × 3L × 3.2mm OD brass |
+| SHCS | 4 | M2 × 16mm |
+| SHCS | 2 | M2 × 6mm |
+| Flat washer | 2 | M2 |
+| Magnets | 3 | 8mm dia × 3mm neodymium disc |
+
+**Printed parts:**
+
+| STL | Material | Qty |
+|---|---|---|
+| `chassis` | PLA or similar rigid | 1 |
+| `bezel` | PLA or similar rigid | 1 |
+| `display_spacer` | PLA or similar rigid | 1 |
+| `foot` | **TPU** | 3 |
+| `user_button` | **TPU** | 2 |
+
+Use the **15mm** patch antenna (Adafruit 2461), not the 9mm (2460) — the 9mm was tested
+on this design and contributed essentially nothing (1–2 satellites vs ~20). Mount the
+patch with its radiating face toward the horizon; on a forward-tilted tank mount that
+actually aims it at the sky and keeps it away from the ESP32's own antenna.
+
+Printed in PLA here. If your bike lives in the sun, use **PETG or ASA** for the rigid
+parts — a black enclosure on a steel tank can approach PLA's glass transition (~60 °C)
+and creep under magnet load and screw tension.
+
+## Flashing
+
+The G1 uses the same ESP32-S3-WROOM-1-N16R8 module as the Adafruit Qualia S3 RGB666,
+so it runs **stock CircuitPython** — no custom build.
+
+1. Flash the **Adafruit Qualia S3 RGB666** CircuitPython build (tested on 10.2.1) from
+   circuitpython.org. To enter ROM download mode: hold the button through an EN reset.
+2. Install the two required libraries from the **9.x-mpy** bundle (it covers 10.x too):
+   - `lib/adafruit_display_text/`
+   - `lib/adafruit_ticks.mpy`
+3. Copy everything from `firmware/` to the CIRCUITPY root, including `dials/`.
+   `code.py` is the entry point.
+
+`adafruit_display_text` is **not** frozen into the build, and it needs `adafruit_ticks`
+alongside it. If either is missing the firmware prints its init lines and then dies
+before the backlight comes on — a silent dark screen.
+
+### If you write your own firmware
+
+- **`board.*` pins do NOT match this board.** GPIO was remapped for a round PCB. Use
+  `microcontroller.pin.GPIOxx` explicitly and check `hardware/gpio_mapping.csv`.
+  (`board.SDA` resolves to a pin used here for battery sense.)
+- The dot-clock framebuffer needs **RGB565 (5/6/5)** pin counts, not 6/6/6. The two
+  dropped colour LSBs (GPIO4, GPIO13) must be **driven low** — the ST7701S has internal
+  pull-ups, so a floating LSB adds a constant +1 to blue and red.
+- Pad 36 is **GPIO44** and pad 37 is **GPIO43**. Espressif numbers them out of order.
+  This has caused real confusion; trust the CSV.
+
+## Known issues and errata
+
+Published openly. None of these stop the device working as shown in the demo.
+
+**1. Slow startup — 10 to 30 seconds unresponsive.** The display's 18 MHz dot clock jams
+GPS nav-data *demodulation*: the receiver tracks satellites at full strength but cannot
+decode a fix while the screen is live. Isolated to the clock edge itself — a solid black
+fill with no data toggling still blocks it — so no content choice helps. The firmware
+therefore acquires the fix with the framebuffer released and only then brings the display
+up. The fix holds fine once the display is on. Cost: the screen is dark or dim and the
+device ignores input for upwards of 10 seconds, in practice up to about 30. It looks like
+a dead board if you aren't expecting it.
+
+**2. No hardware OFF on the fabricated Rev2 — fixed in the OSHWLab schematic, NOT yet
+validated.** The latch MOSFET (Q3, AO3401A) had source and drain reversed. A P-channel
+MOSFET's body diode conducts drain-to-source, so the reversal pointed it from the input
+node straight at the system rail: the battery reached the load regardless of the gate. No
+true off state — the assembled unit is powered down by unplugging USB or disconnecting the
+battery. The published schematic contains the correction (a single S/D swap, which also
+makes the gate pull-up correctly gate-to-source). **It requires no firmware change**, but
+it has never been fabricated or bench-tested. Treat it as schematic-verified only.
+
+**3. Latch hold pin is on GPIO43 (U0TXD) — accepted risk.** GPIO43's default function is
+UART0 TX, which the ROM bootloader drives high every boot. With Q3 corrected this is
+mostly benign — the MCU is unpowered until the button is pressed, so the latch can't
+self-assert, and the ROM driving TXD0 high early actually helps *hold* the latch after a
+press. Residual risks: a shutdown race (if the MCU browns out and the ROM restarts while
+the rail is still decaying, TXD0 goes high again and can re-latch), and the pin reverting
+to UART if UART0 is re-initialised. It was left in place deliberately — the board is
+GPIO-full (the only unconnected module pads are the in-package PSRAM lines), so moving it
+would mean sacrificing an existing function *and* changing firmware, i.e. shipping two
+unvalidated changes at once. One documented erratum is the better trade.
+
+**4. Occasional display glitch — cause suspected, not confirmed.** The display
+periodically slips a single frame: the whole image shifts and recovers on the next
+refresh. Working theory is PSRAM bandwidth contention starving the LCD DMA — the panel has
+no memory, so the framebuffer is re-read from PSRAM ~60×/s over a shared bus, and a long
+enough CPU or GC burst causes a FIFO underrun. **That is a hypothesis, not a proven root
+cause.** Mitigated by running the pixel clock at 9 MHz instead of 18 and letting GC run
+freely, which reduces it to an occasional twitch. A custom CircuitPython build with
+hardware bounce buffers was tried and failed: the refill ISR reads from a cached PSRAM
+framebuffer, which is incompatible with how CircuitPython manages that memory. A real fix
+likely means bypassing `displayio` for a direct framebuffer path.
+
+**Also:** deep sleep draws ~40 mA rather than microamps, because the ESP32-S3's LCD
+peripheral power domain doesn't fully gate once the dot-clock framebuffer has been used.
+With erratum 2, standby current is the weakest part of this revision. Note that once
+erratum 2's fix is built, deep sleep will likely become a true power-off instead, since
+GPIO43 is not RTC-capable and won't hold the latch through sleep — good for drain, but a
+button press becomes a cold boot with full GPS reacquisition.
+
+## Licensing
+
+- **Hardware** (enclosure STLs, hardware documentation): **CERN-OHL-S v2**, strongly
+  reciprocal. See `LICENSE`.
+- **Firmware**: **MIT**. See `firmware/LICENSE`.
+
+Copyright 2026 tolerancestack.
+
+This project describes Open Hardware licensed under CERN-OHL-S v2.
+Source location: [ADD GITHUB REPO LINK]
+
+Per CERN-OHL-S v2 section 4, if you produce hardware based on this source you must, where
+practicable, keep the Source Location visible on the external case or documentation of the
+product you make.
