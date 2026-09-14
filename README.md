@@ -6,8 +6,8 @@ Runs CircuitPython.
 
 **▶ Demo video:** https://youtu.be/wC2YSeoY7uA
 
-**PCB design files (schematic, PCB, BOM, gerbers):** [ADD OSHWLAB PROJECT LINK]
-**Enclosure on Printables:** [ADD PRINTABLES LINK]
+**PCB design files (schematic, PCB, BOM, gerbers):** https://oshwlab.com/jlcnak2a/project_sgxgcnrl
+**Enclosure on Printables:** https://www.printables.com/model/1841998
 
 ---
 
@@ -155,7 +155,7 @@ button press becomes a cold boot with full GPS reacquisition.
 Copyright 2026 tolerancestack.
 
 This project describes Open Hardware licensed under CERN-OHL-S v2.
-Source location: [ADD GITHUB REPO LINK]
+Source location: https://github.com/tolerancestack/benchmoto-g1
 
 Per CERN-OHL-S v2 section 4, if you produce hardware based on this source you must, where
 practicable, keep the Source Location visible on the external case or documentation of the

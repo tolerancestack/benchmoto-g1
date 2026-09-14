@@ -70,8 +70,8 @@ needs the same manual rename.
 - YouTube description → OSHWLab, GitHub, Printables
 - README licence section → GitHub repo as the CERN-OHL-S **Source Location**
 
-Placeholders still to fill once the URLs exist: `[ADD OSHWLAB PROJECT LINK]`,
-`[ADD PRINTABLES LINK]`, `[ADD GITHUB REPO LINK]`.
+Placeholders still to fill once the URLs exist: `https://oshwlab.com/jlcnak2a/project_sgxgcnrl`,
+`https://www.printables.com/model/1841998`, `https://github.com/tolerancestack/benchmoto-g1`.
 
 ## Re-exporting
 
