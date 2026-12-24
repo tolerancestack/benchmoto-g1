@@ -42,6 +42,23 @@ BIT_CHRG_STATUS = 6  # P6 (input, needs pull-up)
 BIT_GPS_RESET = 7    # P7
 
 
+# Panel-side 180-degree flip, sent after NHD_ASXP_INIT_SEQUENCE.
+# Used together with display.rotation = 180 so the two cancel and the picture
+# stays upright. Why: on CircuitPython 11 the LVGL display core draws
+# rotation-0 updates layer by layer straight into the live framebuffer (a
+# moving needle briefly loses pieces); at rotation 180 it renders each area
+# into a stripe buffer and copies the finished result (CircuitPython #12094).
+# [VERIFIED -- Espressif esp_lcd_st7701 driver, panel_st7701_mirror():
+#  mirror X = Command2 BK0, SDIR (0xC7) SS bit 2; mirror Y = MADCTL (0x36)
+#  ML bit 4. Both together = 180 degrees.]
+PANEL_FLIP_180_SEQUENCE = [
+    (0xFF, bytes([0x77, 0x01, 0x00, 0x00, 0x10]), 0),   # Command2 BK0
+    (0xC7, bytes([0x04]), 0),                            # SDIR: SS = 1
+    (0xFF, bytes([0x77, 0x01, 0x00, 0x00, 0x00]), 0),   # back to Command1
+    (0x36, bytes([0x10]), 0),                            # MADCTL: ML = 1
+]
+
+
 class IOExpanderSPI:
     """Bit-bang 4-wire SPI (separate DCX pin) to the ST7701S via the
     PI4IOE5V6408 I2C IO expander. CS/CLK active per ST7701S datasheet:
@@ -382,7 +399,8 @@ def get_tft_timings():
     # on, which needs far less RF margin. See
     # firmware/_working_9mhz_stock_20260901/README.md for the full rationale.
     return {
-        "frequency": 9_000_000,
+        "frequency": 18_000_000,   # 2026-12-24: back to 18 MHz on CP 11.0.1 (bounce buffers);
+                                  # 9 MHz was the CP 10.2.1 shift workaround
         "width": 480,
         "height": 480,
         "hsync_pulse_width": 20,

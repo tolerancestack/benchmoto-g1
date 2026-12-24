@@ -30,6 +30,7 @@ Usage:
 """
 
 import math
+import time
 import displayio
 import vectorio
 
@@ -142,6 +143,22 @@ def _needle_polygon(angle_rad, length, tail, half_width):
         (tail_x, tail_y),
         (-px, -py),
     ]
+
+
+def _needle_polygon_lance(angle_rad, length, tail, half_width, tip_half=1.5):
+    """Tapered needle: narrow flat tip, full width at the pivot, slightly
+    narrower squared-off tail (counterweight). Six points, convex."""
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+
+    def pt(a, perp):
+        # a: distance along the needle axis; perp: offset across it.
+        return (int(c * a - s * perp), int(-s * a - c * perp))
+
+    tail_half = half_width * 0.8
+    return [pt(length, tip_half), pt(length, -tip_half),
+            pt(0, -half_width), pt(-tail, -tail_half),
+            pt(-tail, tail_half), pt(0, half_width)]
 
 
 # ---------------------------------------------------------------------------
@@ -365,31 +382,43 @@ class Needle:
     """Animated gauge needle using a vectorio.Polygon with mutable points."""
 
     def __init__(self, color=0xFF0000, length=NEEDLE_LENGTH,
-                 tail=NEEDLE_TAIL, width=NEEDLE_WIDTH):
+                 tail=NEEDLE_TAIL, width=NEEDLE_WIDTH, style="kite",
+                 cap_radius=8, cap_color=0xFFFFFF, cap_inner=None):
+        """style: "kite" (original thin triangle) or "lance" (tapered, with a
+        squared tail). cap_inner: optional (radius, color) dot on the hub."""
         self._length = length
         self._tail = tail
         self._half_width = width // 2
+        self._poly_fn = (_needle_polygon_lance if style == "lance"
+                         else _needle_polygon)
         self._current_angle = _value_to_angle(0, 1)  # Start at 0
         self._target_angle = self._current_angle
         self._smoothing = 0.25  # Exponential smoothing factor (0-1, lower = smoother)
+        self._last_t = None
 
         palette = displayio.Palette(1)
         palette[0] = color
 
-        pts = _needle_polygon(
+        pts = self._poly_fn(
             self._current_angle, self._length, self._tail, self._half_width)
         self._polygon = vectorio.Polygon(
             pixel_shader=palette, points=pts, x=CX, y=CY)
+        self._last_pts = pts
 
         # Center cap (small circle over the pivot)
         cap_palette = displayio.Palette(1)
-        cap_palette[0] = 0xFFFFFF
+        cap_palette[0] = cap_color
         self._cap = vectorio.Circle(
-            pixel_shader=cap_palette, radius=8, x=CX, y=CY)
+            pixel_shader=cap_palette, radius=cap_radius, x=CX, y=CY)
 
         self._group = displayio.Group()
         self._group.append(self._polygon)
         self._group.append(self._cap)
+        if cap_inner:
+            inner_palette = displayio.Palette(1)
+            inner_palette[0] = cap_inner[1]
+            self._group.append(vectorio.Circle(
+                pixel_shader=inner_palette, radius=cap_inner[0], x=CX, y=CY))
 
     def set_value(self, value, dial, animate=True):
         """Set the needle to point at `value` on the given DialFace.
@@ -402,25 +431,40 @@ class Needle:
             getattr(dial, "arc_start", None), getattr(dial, "arc_sweep", None))
 
         if animate:
-            # Exponential smoothing
+            # Exponential smoothing, time-based so the needle responds the
+            # same at any update rate. _smoothing is the fraction of the gap
+            # closed per 0.2 s (the original 5 Hz tuning).
+            now = time.monotonic()
+            dt = min(1.0, now - self._last_t) if self._last_t else 0.2
+            self._last_t = now
+            alpha = 1.0 - (1.0 - self._smoothing) ** (dt / 0.2)
             diff = self._target_angle - self._current_angle
-            self._current_angle += diff * self._smoothing
+            self._current_angle += diff * alpha
         else:
             self._current_angle = self._target_angle
 
-        self._polygon.points = _needle_polygon(
-            self._current_angle, self._length, self._tail, self._half_width)
+        self._apply_points()
 
     def set_raw_angle(self, angle_rad):
         """Set needle to an arbitrary angle (for compass use)."""
         self._current_angle = angle_rad
         self._target_angle = angle_rad
-        self._polygon.points = _needle_polygon(
-            self._current_angle, self._length, self._tail, self._half_width)
+        self._apply_points()
 
     @property
     def group(self):
         return self._group
+
+    def _apply_points(self):
+        # Assigning .points marks the polygon dirty even if nothing moved, so
+        # at rest the needle was redrawn every frame -- visible as flicker on
+        # CircuitPython 11 (single framebuffer, drawn while it is scanned).
+        # Only assign when the integer pixel geometry actually changes.
+        pts = self._poly_fn(
+            self._current_angle, self._length, self._tail, self._half_width)
+        if pts != self._last_pts:
+            self._polygon.points = pts
+            self._last_pts = pts
 
     def add_to_group(self, parent_group):
         """Append needle + cap to a parent displayio.Group."""
@@ -457,6 +501,73 @@ class DigitalReadout:
         new_text = fmt.format(value) if value is not None else "---"
         if self._label.text != new_text:
             self._label.text = new_text
+
+    @property
+    def group(self):
+        return self._group
+
+    def add_to_group(self, parent_group):
+        parent_group.append(self._group)
+
+
+# ---------------------------------------------------------------------------
+# SpriteReadout — digits from a pre-rendered sprite sheet
+# ---------------------------------------------------------------------------
+class SpriteReadout:
+    """Numeric readout drawn from fonts/speed_digits.bmp (assets/make_speed_font.py).
+
+    The sheet holds 11 equal cells: "0".."9" then blank. Each digit is a
+    one-cell TileGrid, so changing a digit is a tile-index change: no glyph
+    rendering on the device, and only changed cells redraw. Palette index 0
+    is transparent. An optional unit sprite sits below the digits.
+    """
+
+    def __init__(self, sheet_path, center_y, digits=3, unit_path=None,
+                 unit_gap=4):
+        got = _load_indexed_bmp_to_ram(sheet_path)
+        if got is None:
+            raise OSError("no sprite sheet " + sheet_path)
+        bmp, pal = got
+        pal.make_transparent(0)
+        self._cw = bmp.width // 11
+        self._ch = bmp.height
+        self._group = displayio.Group()
+        self._cells = []
+        for _ in range(digits):
+            tg = displayio.TileGrid(bmp, pixel_shader=pal, width=1, height=1,
+                                    tile_width=self._cw, tile_height=self._ch,
+                                    default_tile=10, y=center_y - self._ch // 2)
+            self._cells.append(tg)
+            self._group.append(tg)
+        self._text = None
+        if unit_path:
+            got = _load_indexed_bmp_to_ram(unit_path)
+            if got is not None:
+                ubmp, upal = got
+                upal.make_transparent(0)
+                self._group.append(displayio.TileGrid(
+                    ubmp, pixel_shader=upal, x=CX - ubmp.width // 2,
+                    y=center_y + self._ch // 2 + unit_gap))
+        self.set_value(0)
+
+    def set_value(self, value, fmt="{:.0f}"):
+        """Show value centred on CX. Only touches cells that change."""
+        text = fmt.format(value) if value is not None else ""
+        text = text[-len(self._cells):]
+        if text == self._text:
+            return
+        self._text = text
+        x0 = CX - len(text) * self._cw // 2
+        for i, tg in enumerate(self._cells):
+            if i < len(text) and text[i].isdigit():
+                d = int(text[i])
+                if tg[0] != d:
+                    tg[0] = d
+                x = x0 + i * self._cw
+                if tg.x != x:
+                    tg.x = x
+            elif tg[0] != 10:
+                tg[0] = 10
 
     @property
     def group(self):

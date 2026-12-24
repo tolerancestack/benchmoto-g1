@@ -30,10 +30,11 @@ except ImportError:
 from gauge_renderer import (
     DialFace, DialScale, Needle, DigitalReadout, load_dial_bitmap,
     CX, CY, _value_to_angle, _needle_polygon,
-    NEEDLE_LENGTH, NEEDLE_TAIL, NEEDLE_WIDTH,
+    NEEDLE_LENGTH, NEEDLE_TAIL, NEEDLE_WIDTH, SpriteReadout,
 )
 
 import vectorio
+from g1_font import AALabel, load_font
 
 
 # ---------------------------------------------------------------------------
@@ -52,8 +53,19 @@ UNIT_IMPERIAL = "imperial"
 # The original ChatGPT speed1_rich.bmp used 199.0/218.1 (non-standard).
 # Current shipped dials: speed_mph_device.bmp + speed_kmh_device.bmp = 210/240.
 # ---------------------------------------------------------------------------
-SPEED_DIAL_ARC_START = 210.0
+SPEED_DIAL_ARC_START = 210.0   # default for programmatic / *_device dials
 SPEED_DIAL_ARC_SWEEP = 240.0
+
+# Per-unit dial theme: art, MEASURED arc, and whether the art already prints
+# the unit. mph = "speed5" art (assets/speed5_device.bmp, chosen 2026-12-24).
+SPEED_DIAL_THEMES = {
+    "mph": {"art": "dials/speed_mph.bmp", "arc": (196.0, 212.2),
+            "unit_sprite": "fonts/unit_mph.bmp"},
+    "kmh": {"art": "dials/speed_kmh.bmp", "arc": (210.0, 240.0),
+            "unit_sprite": None},   # the km/h art has "km/h" printed on it
+}
+SPEED_READOUT_Y = CY + 94      # digits sit below the hub, out of the needle's path
+SPEED_STATUS_Y = CY + 185      # GPS dot + battery row
 
 
 class UnitSystem:
@@ -143,6 +155,10 @@ class BasePage:
 
     name = "base"
 
+    # Display tick rate while this page is shown (Hz). Text pages need little;
+    # the Speed page runs fast so the needle sweeps smoothly.
+    update_hz = 5.0
+
     def __init__(self):
         self._group = displayio.Group()
         self._built = False
@@ -192,9 +208,11 @@ SPEED_SLOW_ELEMENT_S = 1.0
 
 
 class SpeedPage(BasePage):
-    """Speedometer: 240° sweep needle, digital readout, GPS status."""
-
+    """Speedometer: sweep needle, digital readout, GPS status."""
     name = "speed"
+    # 30 Hz requested; ~16-20 Hz achieved on CP 11.0.1 at 18 MHz (measured
+    # 2026-12-24), which reads as a smooth sweep instead of 5 Hz ticking.
+    update_hz = 30.0
 
     def __init__(self, units):
         super().__init__()
@@ -213,8 +231,8 @@ class SpeedPage(BasePage):
 
     def build(self):
         # Dial face: prefer a designed BMP, fall back to drawing it.
-        dial_path = "dials/speed_{}.bmp".format(
-            "mph" if self._units.is_imperial else "kmh")
+        theme = SPEED_DIAL_THEMES["mph" if self._units.is_imperial else "kmh"]
+        dial_path = theme["art"]
         tile = load_dial_bitmap(dial_path)
 
         if tile is not None:
@@ -223,8 +241,8 @@ class SpeedPage(BasePage):
             self._group.append(tile)
             self._dial = DialScale(
                 self._units.speed_max,
-                arc_start=SPEED_DIAL_ARC_START,
-                arc_sweep=SPEED_DIAL_ARC_SWEEP)
+                arc_start=theme["arc"][0],
+                arc_sweep=theme["arc"][1])
             # The BMP already contains the unit label baked into the art.
         else:
             # Drawn fallback: black background + vectorio ticks/labels.
@@ -242,11 +260,21 @@ class SpeedPage(BasePage):
             self._dial.add_to_group(self._group)
 
         # Digital readout (upper center)
-        self._readout = DigitalReadout(y_offset=-70, scale=5)
+        # Digital readout: bold sprite digits below the hub (never under the
+        # needle). Falls back to the terminalio readout if the sprites are
+        # missing from the board.
+        try:
+            self._readout = SpriteReadout(
+                "fonts/speed_digits.bmp", center_y=SPEED_READOUT_Y,
+                unit_path=theme["unit_sprite"])
+        except OSError as e:
+            print("[SPEED] sprite readout unavailable ({}), using text".format(e))
+            self._readout = DigitalReadout(y_offset=SPEED_READOUT_Y - CY, scale=5)
         self._readout.add_to_group(self._group)
-
-        # Needle
-        self._needle = Needle(color=0xFF3300, width=7)
+        # Needle: tapered, tip reaching into the major ticks, dark hub.
+        self._needle = Needle(color=0xFF3000, length=178, tail=34, width=14,
+                              style="lance", cap_radius=16, cap_color=0x282828,
+                              cap_inner=(6, 0x787878))
         self._needle.add_to_group(self._group)
 
         # --- Lower center: GPS dot + battery bar ---
@@ -254,15 +282,16 @@ class SpeedPage(BasePage):
         self._gps_palette = displayio.Palette(1)
         self._gps_palette[0] = 0xFF0000
         self._gps_dot = vectorio.Circle(
-            pixel_shader=self._gps_palette, radius=5, x=CX - 30, y=CY + 70)
+            pixel_shader=self._gps_palette, radius=5, x=CX - 40,
+            y=SPEED_STATUS_Y)
         self._group.append(self._gps_dot)
 
         # Battery bar (outline drawn as rectangles, fill is dynamic)
         bat_palette = displayio.Palette(1)
         bat_palette[0] = 0x888888
         # Battery outline: 40x16 box
-        self._bat_x = CX - 5
-        self._bat_y = CY + 62
+        self._bat_x = CX - 10
+        self._bat_y = SPEED_STATUS_Y - 8
         self._bat_w = 40
         self._bat_h = 16
         # Outline (top)
@@ -434,18 +463,18 @@ class CompassPage(BasePage):
             return
 
         # --- Top: big GPS elevation + unit ---
-        self._alt_label = Label(
-            terminalio.FONT, text="---", color=0xFFFFFF, scale=6,
+        self._alt_label = AALabel(
+            load_font(60), text="---", color=0xFFFFFF,
             anchor_point=(0.5, 0.5), anchored_position=(CX, 150))
         self._group.append(self._alt_label)
-        self._alt_unit_label = Label(
-            terminalio.FONT, text="FT", color=0x888888, scale=2,
+        self._alt_unit_label = AALabel(
+            load_font(28), text="FT", color=0x888888,
             anchor_point=(0.5, 0.5), anchored_position=(CX, 200))
         self._group.append(self._alt_unit_label)
 
         # --- Bottom-left: big cardinal + numeric heading ---
-        self._cardinal_label = Label(
-            terminalio.FONT, text="--", color=0xFFFFFF, scale=6,
+        self._cardinal_label = AALabel(
+            load_font(60), text="--", color=0xFFFFFF,
             anchor_point=(0.5, 0.5), anchored_position=(CX - 70, CY + 70))
         self._group.append(self._cardinal_label)
 
@@ -459,8 +488,8 @@ class CompassPage(BasePage):
                 _cal_color = 0x00FF00
         except Exception:
             pass
-        self._heading_label = Label(
-            terminalio.FONT, text="---", color=_cal_color, scale=3,
+        self._heading_label = AALabel(
+            load_font(28), text="---", color=_cal_color,
             anchor_point=(0.5, 0.5), anchored_position=(CX - 70, CY + 130))
         self._group.append(self._heading_label)
 
@@ -473,8 +502,8 @@ class CompassPage(BasePage):
             x=CX + 80, y=CY + 95))
 
         # Source (GPS/MAG/STALE) indicator, small, bottom-center.
-        self._source_label = Label(
-            terminalio.FONT, text="GPS", color=0x888888, scale=1,
+        self._source_label = AALabel(
+            load_font(18), text="GPS", color=0x888888,
             anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 180))
         self._group.append(self._source_label)
 
@@ -510,7 +539,7 @@ class CompassPage(BasePage):
             self._cardinal_label.text = card
 
         # --- Numeric heading (integer degrees) ---
-        new_text = "{:.0f} deg".format(heading)
+        new_text = "{:.0f}\u00b0".format(heading)
         if self._heading_label.text != new_text:
             self._heading_label.text = new_text
 
@@ -583,6 +612,9 @@ class CompassPage(BasePage):
 
         # Read initial raw values for diagnostics
         try:
+            i2c = getattr(state, "_i2c", None)
+            if i2c is None:
+                raise RuntimeError("no I2C on state")
             while not i2c.try_lock():
                 pass
             try:
@@ -782,8 +814,8 @@ class TripPage(BasePage):
             return
 
         # Title
-        title = Label(
-            terminalio.FONT, text="TRIP", color=0xFFFFFF, scale=3,
+        title = AALabel(
+            load_font(28), text="TRIP", color=0xFFFFFF,
             anchor_point=(0.5, 0.0), anchored_position=(CX, 60))
         self._group.append(title)
 
@@ -796,19 +828,19 @@ class TripPage(BasePage):
             ("elev", "ELEV:", "---", 300),
         ]
         for key, prefix, default, y in fields:
-            pfx = Label(
-                terminalio.FONT, text=prefix, color=0x888888, scale=2,
+            pfx = AALabel(
+                load_font(28), text=prefix, color=0x888888,
                 anchor_point=(0.0, 0.5), anchored_position=(100, y))
             self._group.append(pfx)
-            val = Label(
-                terminalio.FONT, text=default, color=0xFFFFFF, scale=2,
+            val = AALabel(
+                load_font(28), text=default, color=0xFFFFFF,
                 anchor_point=(1.0, 0.5), anchored_position=(380, y))
             self._group.append(val)
             self._labels[key] = val
 
         # Reset hint
-        hint = Label(
-            terminalio.FONT, text="HOLD TO RESET", color=0x555555, scale=1,
+        hint = AALabel(
+            load_font(18), text="HOLD TO RESET", color=0x555555,
             anchor_point=(0.5, 1.0), anchored_position=(CX, 420))
         self._group.append(hint)
 
@@ -963,13 +995,13 @@ class ClockPage(BasePage):
         if not HAS_LABELS:
             return
 
-        self._time_label = Label(
-            terminalio.FONT, text="--:--:--", color=0xFFFFFF, scale=5,
+        self._time_label = AALabel(
+            load_font(60), text="--:--:--", color=0xFFFFFF,
             anchor_point=(0.5, 0.5), anchored_position=(CX, CY - 20))
         self._group.append(self._time_label)
 
-        self._date_label = Label(
-            terminalio.FONT, text="----/--/--", color=0x888888, scale=2,
+        self._date_label = AALabel(
+            load_font(28), text="----/--/--", color=0x888888,
             anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 40))
         self._group.append(self._date_label)
 

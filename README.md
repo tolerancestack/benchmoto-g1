@@ -26,6 +26,8 @@ firmware/           CircuitPython firmware (MIT)
   gauge_renderer.py dial / needle / readout primitives
   g1_persist.py     NVM persistence (units, trip, mag cal)
   g1_time.py        GPS UTC -> local time with US daylight saving
+  g1_font.py        antialiased text (Barlow) for the text pages
+  fonts/            Barlow Semi Condensed Bold glyph sheets (SIL OFL, see fonts/OFL.txt)
   dials/            dial face bitmaps (swap these to restyle the gauge)
 hardware/
   gpio_mapping.csv  authoritative pin map — read this before writing firmware
@@ -73,12 +75,13 @@ and creep under magnet load and screw tension.
 The G1 uses the same ESP32-S3-WROOM-1-N16R8 module as the Adafruit Qualia S3 RGB666,
 so it runs **stock CircuitPython** — no custom build.
 
-1. Flash the **Adafruit Qualia S3 RGB666** CircuitPython build (tested on 10.2.1) from
+1. Flash the **Adafruit Qualia S3 RGB666** CircuitPython build, **11.0.1 or later**, from
    circuitpython.org. To enter ROM download mode: hold the button through an EN reset.
-2. Install the two required libraries from the **9.x-mpy** bundle (it covers 10.x too):
+   (10.x works but the display shifts on every redraw; see erratum 4.)
+2. Install the two required libraries from the **11.x-mpy** bundle:
    - `lib/adafruit_display_text/`
    - `lib/adafruit_ticks.mpy`
-3. Copy everything from `firmware/` to the CIRCUITPY root, including `dials/`.
+3. Copy everything from `firmware/` to the CIRCUITPY root, including `dials/` and `fonts/`.
    `code.py` is the entry point.
 
 `adafruit_display_text` is **not** frozen into the build, and it needs `adafruit_ticks`
@@ -139,9 +142,15 @@ settings change in RAM and are written in one flush at moments you can't see —
 dark part of a page transition, inside a short backlight dip after a long press, a few
 seconds after coming to a stop, and at sleep/shutdown — with a 30-minute backstop while
 moving. Expect one single-frame glitch at a stop or on the backstop; nothing else.
-The 9 MHz pixel clock (instead of 18) is still used. Upstream CircuitPython 11 also
-changed the dot-clock driver to fix a separate jitter (PR #11522); this firmware is
-validated on 10.2.1 only.
+
+**Two more display fixes need CircuitPython 11.0.1.** On 10.x every redraw of moving
+content shifted the picture horizontally; upstream PR #11522 (bounce buffers) fixes it,
+and the firmware is back on the 18 MHz pixel clock. On 11.x, displayio is drawn by LVGL,
+which at `rotation = 0` paints changed areas layer by layer into the framebuffer the panel
+is reading, so a moving needle briefly loses pieces. The firmware sets
+`display.rotation = 180`, where LVGL renders into a stripe buffer and copies the finished
+result, and flips the panel 180° in the ST7701S (SDIR SS bit + MADCTL ML bit) so the
+picture stays upright. See CircuitPython issue #12094.
 
 **5. Clock time zone.** The clock applies the US daylight-saving rule to a standard-time
 offset stored in NVM (default US Central, UTC−6). There is no on-device time-zone setting

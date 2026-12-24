@@ -79,7 +79,7 @@ BATT_SAMPLES = 32             # per-read average; HALF the 66 reads the
 SHORT_PRESS_MAX_MS = 600
 LONG_PRESS_MS = 1500
 SHUTDOWN_PRESS_MS = 5000
-DISPLAY_UPDATE_HZ = 5.0       # 5 Hz for smooth needle animation
+DISPLAY_UPDATE_HZ = 5.0       # default display tick; pages can override (update_hz)
 
 # --- Page-transition fade (cosmetic) ----------------------------------------
 # A quick backlight fade down/up around a page switch. This is purely a
@@ -298,7 +298,7 @@ def bring_up_display(i2c):
     import dotclockframebuffer
     import framebufferio
     from benchmoto_g1_display import (
-        IOExpanderSPI, NHD_ASXP_INIT_SEQUENCE,
+        IOExpanderSPI, NHD_ASXP_INIT_SEQUENCE, PANEL_FLIP_180_SEQUENCE,
         get_tft_pins_565, get_tft_timings, ground_unused_rgb_lsbs)
 
     # Must happen before the framebuffer starts clocking pixels out.
@@ -308,14 +308,18 @@ def bring_up_display(i2c):
     spi = IOExpanderSPI(i2c)
     spi.begin()
     spi.reset_display()
-    for cmd, data, delay_s in NHD_ASXP_INIT_SEQUENCE:
+    for cmd, data, delay_s in NHD_ASXP_INIT_SEQUENCE + PANEL_FLIP_180_SEQUENCE:
         spi.write_command(cmd, data)
         if delay_s:
             time.sleep(delay_s)
-
     tft = dotclockframebuffer.DotClockFramebuffer(
         **get_tft_pins_565(), **get_tft_timings())
     display = framebufferio.FramebufferDisplay(tft, auto_refresh=False)
+    # Software 180 cancels the panel-side flip above. At rotation 180 CP 11's
+    # LVGL core renders each dirty area into a stripe buffer and copies the
+    # finished result; at rotation 0 it draws layer by layer into the live
+    # framebuffer and a moving needle visibly loses pieces (CP #12094).
+    display.rotation = 180
 
     bitmap = displayio.Bitmap(480, 480, 1)
     palette = displayio.Palette(1)
@@ -1072,7 +1076,7 @@ def main():
 
         # --- Display update ---
         if now >= next_display:
-            next_display = now + (1.0 / DISPLAY_UPDATE_HZ)
+            next_display = now + (1.0 / getattr(pm.current_page, "update_hz", DISPLAY_UPDATE_HZ))
 
             # Refresh sensors at display rate
             mag.read()
@@ -1268,7 +1272,7 @@ def main():
                     # transition (see switch_page_faded).
                     # Resync the display timer so the masked refresh we just did
                     # doesn't immediately fire another one.
-                    next_display = time.monotonic() + (1.0 / DISPLAY_UPDATE_HZ)
+                    next_display = time.monotonic() + (1.0 / getattr(pm.current_page, "update_hz", DISPLAY_UPDATE_HZ))
                 press_start = None
                 press_handled = False
 
