@@ -948,7 +948,7 @@ class ClockPage(BasePage):
 
     name = "clock"
 
-    def __init__(self, utc_offset=-5.0):
+    def __init__(self, utc_offset=-6.0):
         super().__init__()
         self._utc_offset = utc_offset
         self._time_label = None
@@ -974,27 +974,28 @@ class ClockPage(BasePage):
         self._group.append(self._date_label)
 
     def update(self, state):
+        # UTC from GPS -> local, with US daylight saving and the local date
+        # (the raw RMC date is UTC, so it would flip to "tomorrow" in the
+        # evening). self._utc_offset is the STANDARD-time offset.
+        import g1_time
         utc = getattr(state, "utc_time", None)
-        if utc and self._time_label:
-            # utc is (h, m, s) or None
-            h, m, s = utc
-            # Apply UTC offset
+        ymd = g1_time.parse_rmc_date(getattr(state, "date_raw", None))
+        if not utc or not self._time_label:
+            return
+        h, m, s = utc
+        if ymd and ymd[0] >= 2020:
+            y, mo, d, h, m, s, _dst = g1_time.local_time(
+                ymd[0], ymd[1], ymd[2], h, m, s, self._utc_offset)
+            date_text = "{}/{:02d}/{:02d}".format(y, mo, d)
+        else:
+            # No valid date yet: can't know DST, show standard time.
             h = int((h + self._utc_offset) % 24)
-            new_text = "{:02d}:{:02d}:{:02d}".format(h, m, s)
-            if self._time_label.text != new_text:
-                self._time_label.text = new_text
-
-        date_raw = getattr(state, "date_raw", None)
-        if date_raw and self._date_label and len(date_raw) >= 6:
-            # DDMMYY -> YYYY/MM/DD
-            dd = date_raw[0:2]
-            mm = date_raw[2:4]
-            yy = date_raw[4:6]
-            yr = int(yy)
-            year = 2000 + yr if yr < 80 else 1900 + yr
-            new_text = "{}/{}/{}".format(year, mm, dd)
-            if self._date_label.text != new_text:
-                self._date_label.text = new_text
+            date_text = None
+        new_text = "{:02d}:{:02d}:{:02d}".format(h, m, s)
+        if self._time_label.text != new_text:
+            self._time_label.text = new_text
+        if date_text and self._date_label and self._date_label.text != date_text:
+            self._date_label.text = date_text
 
 
 # ---------------------------------------------------------------------------

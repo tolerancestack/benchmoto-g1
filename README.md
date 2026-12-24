@@ -25,6 +25,7 @@ firmware/           CircuitPython firmware (MIT)
   gauge_pages.py    the five UI pages
   gauge_renderer.py dial / needle / readout primitives
   g1_persist.py     NVM persistence (units, trip, mag cal)
+  g1_time.py        GPS UTC -> local time with US daylight saving
   dials/            dial face bitmaps (swap these to restyle the gauge)
 hardware/
   gpio_mapping.csv  authoritative pin map — read this before writing firmware
@@ -128,16 +129,24 @@ GPIO-full (the only unconnected module pads are the in-package PSRAM lines), so 
 would mean sacrificing an existing function *and* changing firmware, i.e. shipping two
 unvalidated changes at once. One documented erratum is the better trade.
 
-**4. Occasional display glitch — cause suspected, not confirmed.** The display
-periodically slips a single frame: the whole image shifts and recovers on the next
-refresh. Working theory is PSRAM bandwidth contention starving the LCD DMA — the panel has
-no memory, so the framebuffer is re-read from PSRAM ~60×/s over a shared bus, and a long
-enough CPU or GC burst causes a FIFO underrun. **That is a hypothesis, not a proven root
-cause.** Mitigated by running the pixel clock at 9 MHz instead of 18 and letting GC run
-freely, which reduces it to an occasional twitch. A custom CircuitPython build with
-hardware bounce buffers was tried and failed: the refill ISR reads from a cached PSRAM
-framebuffer, which is incompatible with how CircuitPython manages that memory. A real fix
-likely means bypassing `displayio` for a direct framebuffer path.
+**4. Display glitch on NVM writes — root-caused, worked around in firmware.** The panel
+has no memory, so the LCD DMA re-reads the framebuffer from PSRAM ~60×/s. On the ESP32-S3,
+CircuitPython implements every `microcontroller.nvm` write (even one byte) as an 8 KB
+flash erase and rewrite, which takes ~80 ms. Flash access disables the cache, which also
+blocks PSRAM, so the DMA starves and the panel slips one frame. Periodic trip saves and
+last-page saves were the "occasional twitch". `g1_persist` now has a deferred-write mode:
+settings change in RAM and are written in one flush at moments you can't see — inside the
+dark part of a page transition, inside a short backlight dip after a long press, a few
+seconds after coming to a stop, and at sleep/shutdown — with a 30-minute backstop while
+moving. Expect one single-frame glitch at a stop or on the backstop; nothing else.
+The 9 MHz pixel clock (instead of 18) is still used. Upstream CircuitPython 11 also
+changed the dot-clock driver to fix a separate jitter (PR #11522); this firmware is
+validated on 10.2.1 only.
+
+**5. Clock time zone.** The clock applies the US daylight-saving rule to a standard-time
+offset stored in NVM (default US Central, UTC−6). There is no on-device time-zone setting
+yet; change the default in `g1_persist.init_defaults()`. Outside the US, or in Arizona,
+the DST rule is wrong for you — pass `dst=False` to `g1_time.local_time()` in `ClockPage.update()`.
 
 **Also:** deep sleep draws ~40 mA rather than microamps, because the ESP32-S3's LCD
 peripheral power domain doesn't fully gate once the dot-clock framebuffer has been used.

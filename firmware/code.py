@@ -42,6 +42,7 @@ gc.collect()
 import busio
 import displayio
 import microcontroller
+import g1_persist
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -90,7 +91,14 @@ TRANSITION_FADE_S = 0.07      # each direction (down, then up)
 TRANSITION_FADE_STEPS = 6
 SPEED_SMOOTHING = 0.5         # EMA alpha for speed (higher = snappier, was 0.3)
 SPEED_ZERO_THRESHOLD = 3.0   # km/h below which speed clamps to 0 (GPS noise floor)
-TRIP_SAVE_INTERVAL_S = 60.0   # Save trip to NVM periodically (brownout safe)
+# NVM write policy. Every nvm write is a flash erase+commit that blocks PSRAM
+# and slips the panel one frame, so writes are deferred (RAM copy in
+# g1_persist) and flushed only at moments the rider can't see or won't care:
+# inside the dark part of a page transition, inside a backlight dip after a
+# long press, a few seconds after coming to a stop, and at soak/sleep/shutdown.
+TRIP_SAVE_INTERVAL_S = 1800.0  # backstop: flush trip after 30 min with no stop
+STOP_SAVE_DELAY_S = 3.0        # stopped this long after moving -> flush trip
+NVM_SETTLE_S = 0.08            # dark hold after a flush (~2 frames) before fade-up
 
 # --- Auto-sleep on inactivity -----------------------------------------------
 # Two-stage timeout, measured from the last "meaningful movement" (speed above
@@ -599,7 +607,7 @@ def shutdown_to_deep_sleep(i2c):
 # ---------------------------------------------------------------------------
 # Page-transition fade (cosmetic)
 # ---------------------------------------------------------------------------
-def switch_page_faded(pm, bl, state, switch_fn):
+def switch_page_faded(pm, bl, state, switch_fn, units=None):
     """Fade the backlight down, switch pages, fade back up. Cosmetic only.
 
     Sequence: fade down -> perform the switch -> full-screen recomposite while
@@ -614,6 +622,56 @@ def switch_page_faded(pm, bl, state, switch_fn):
     bl.fade_to(0.0, TRANSITION_FADE_S, TRANSITION_FADE_STEPS)
     switch_fn()          # e.g. pm.next_page()
     pm.update(state)     # full-screen recomposite happens here, unseen
+    if units is not None:
+        # Screen is dark: the flash write's one-frame slip is invisible here.
+        save_all(state, pm, units, "page")
+        time.sleep(NVM_SETTLE_S)
+    bl.fade_to(1.0, TRANSITION_FADE_S, TRANSITION_FADE_STEPS)
+
+
+_last_trip_sig = None
+
+
+def _trip_sig(state):
+    return (int(state.trip_distance_m), int(state.trip_max_speed * 10),
+            int(state.trip_elevation_gain))
+
+
+def trip_changed(state):
+    """True if the trip differs from what was last written to NVM."""
+    return _trip_sig(state) != _last_trip_sig
+
+
+def _stage(state, pm, units):
+    g1_persist.set_trip(state.trip_distance_m, state.trip_time_s,
+                        state.trip_max_speed, state.trip_elevation_gain)
+    g1_persist.set_last_page(pm._current_idx)
+    g1_persist.set_unit_system("imperial" if units.is_imperial else "metric")
+
+
+def save_all(state, pm, units, tag):
+    """Stage trip/page/units into the RAM copy and flush in ONE nvm write.
+    Prints the write time so flash cost can be measured on hardware."""
+    global _last_trip_sig
+    _stage(state, pm, units)
+    t0 = time.monotonic_ns()
+    wrote = g1_persist.flush()
+    if wrote:
+        print("[NVM] flush ({}) {:.1f} ms".format(
+            tag, (time.monotonic_ns() - t0) / 1e6))
+    _last_trip_sig = _trip_sig(state)
+    return wrote
+
+
+def masked_save(bl, state, pm, units, tag):
+    """Dip the backlight, flush while dark, settle, come back up. Doubles as
+    press feedback after a long-press action."""
+    _stage(state, pm, units)
+    if not g1_persist.dirty():
+        return
+    bl.fade_to(0.0, TRANSITION_FADE_S, TRANSITION_FADE_STEPS)
+    save_all(state, pm, units, tag)
+    time.sleep(NVM_SETTLE_S)
     bl.fade_to(1.0, TRANSITION_FADE_S, TRANSITION_FADE_STEPS)
 
 
@@ -779,8 +837,9 @@ def main():
     )
 
     # --- NVM: restore persisted state ---
-    import g1_persist
     g1_persist.ensure_initialized()
+    # Deferred mode: setters update a RAM copy; save_all() flushes.
+    g1_persist.defer_writes(True)
 
     saved_unit = g1_persist.get_unit_system()
     units = UnitSystem(saved_unit)
@@ -856,6 +915,10 @@ def main():
     next_batt = time.monotonic() + LOW_BATT_CHECK_S
     next_batt_sample = time.monotonic()  # sample immediately on entry
     next_trip_save = time.monotonic() + TRIP_SAVE_INTERVAL_S
+    global _last_trip_sig
+    _last_trip_sig = _trip_sig(state)  # what NVM already holds
+    was_moving = False
+    stopped_since = None
     press_start = None
     press_handled = False
     trip_last_pos = None
@@ -984,10 +1047,7 @@ def main():
                     # Confirmed plug-in. Persist trip, then force re-enum.
                     print("[USB] plug-in edge on P5 — forcing re-enumeration")
                     try:
-                        g1_persist.set_trip(
-                            state.trip_distance_m, state.trip_time_s,
-                            state.trip_max_speed, state.trip_elevation_gain)
-                        g1_persist.set_last_page(pm._current_idx)
+                        save_all(state, pm, units, "shutdown")
                     except Exception as e:
                         print("[USB] trip save failed: {!r}".format(e))
                     if USB_REENUM_USE_RESET:
@@ -1046,8 +1106,7 @@ def main():
             next_batt = now + LOW_BATT_CHECK_S
             if state.battery_voltage < LOW_BATT_V:
                 print("[PWR] LOW BATTERY — sleeping")
-                g1_persist.set_trip(state.trip_distance_m, state.trip_time_s,
-                                    state.trip_max_speed, state.trip_elevation_gain)
+                save_all(state, pm, units, "shutdown")
                 btn.deinit()
                 btn_left.deinit()
                 vbat_sampler.deinit()
@@ -1055,11 +1114,21 @@ def main():
                 shutdown_to_deep_sleep(i2c)
                 return
 
-        # --- Periodic trip save (brownout protection) ---
+        # --- Trip save on stop + 30-min backstop (see NVM write policy) ---
+        if state.speed_smoothed > 0:
+            was_moving = True
+            stopped_since = None
+        elif was_moving:
+            if stopped_since is None:
+                stopped_since = now
+            elif now - stopped_since >= STOP_SAVE_DELAY_S:
+                was_moving = False
+                if trip_changed(state):
+                    save_all(state, pm, units, "stop")
         if now >= next_trip_save:
             next_trip_save = now + TRIP_SAVE_INTERVAL_S
-            g1_persist.set_trip(state.trip_distance_m, state.trip_time_s,
-                                state.trip_max_speed, state.trip_elevation_gain)
+            if trip_changed(state):
+                save_all(state, pm, units, "backstop")
 
         # --- Auto-sleep on inactivity (two-stage) ---
         # Stage 1 at INACTIVITY_SOAK_S: screen off + soak (peripherals idled).
@@ -1077,9 +1146,7 @@ def main():
                   "more ({}).".format(now - last_active, soak_budget,
                                       "USB" if state.usb_connected else "batt"))
             # Persist trip before touching the display (soak releases it).
-            g1_persist.set_trip(state.trip_distance_m, state.trip_time_s,
-                                state.trip_max_speed, state.trip_elevation_gain)
-            g1_persist.set_last_page(pm._current_idx)
+            save_all(state, pm, units, "shutdown")
 
             reason = gps_soak(i2c, gps, bl, btn, btn_left,
                               sleep_after_s=soak_budget)
@@ -1088,8 +1155,7 @@ def main():
                 # Stage 2: deep sleep. Trip already saved above; save once more
                 # in case soak ran long. shutdown handles all peripheral idle.
                 print("[SLEEP] stage 2 — deep sleep")
-                g1_persist.set_trip(state.trip_distance_m, state.trip_time_s,
-                                    state.trip_max_speed, state.trip_elevation_gain)
+                save_all(state, pm, units, "shutdown")
                 btn.deinit()
                 btn_left.deinit()
                 vbat_sampler.deinit()
@@ -1175,9 +1241,7 @@ def main():
                 if held_ms >= SHUTDOWN_PRESS_MS:
                     # 5s hold → always shutdown, regardless of page
                     print("[PWR] Shutdown press (5s)")
-                    g1_persist.set_trip(state.trip_distance_m, state.trip_time_s,
-                                        state.trip_max_speed, state.trip_elevation_gain)
-                    g1_persist.set_last_page(pm._current_idx)
+                    save_all(state, pm, units, "shutdown")
                     btn.deinit()
                     btn_left.deinit()
                     vbat_sampler.deinit()
@@ -1189,17 +1253,19 @@ def main():
                     print("[BTN] Long press on page '{}'".format(pm.current_page.name))
                     pm.on_long_press(state)
                     press_handled = True
-                    # Persist unit change if it happened (SpeedPage toggles units)
-                    g1_persist.set_unit_system(
-                        "imperial" if units.is_imperial else "metric")
+                    # Whatever the action changed (unit toggle, trip reset,
+                    # mag cal) is flushed inside a short backlight dip, which
+                    # hides the one-frame slip and reads as press feedback.
+                    masked_save(bl, state, pm, units, "long-press")
         else:
             if press_start is not None:
                 held_ms = (now - press_start) * 1000
                 if not press_handled and held_ms < SHORT_PRESS_MAX_MS and held_ms > 50:
                     # Short press → next page, with a cosmetic backlight fade
                     # around the switch (does not mask the residual twitch).
-                    switch_page_faded(pm, bl, state, pm.next_page)
-                    g1_persist.set_last_page(pm._current_idx)
+                    switch_page_faded(pm, bl, state, pm.next_page, units)
+                    # Page/units/trip were flushed inside the dark part of the
+                    # transition (see switch_page_faded).
                     # Resync the display timer so the masked refresh we just did
                     # doesn't immediately fire another one.
                     next_display = time.monotonic() + (1.0 / DISPLAY_UPDATE_HZ)

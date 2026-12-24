@@ -41,12 +41,12 @@ whenever the schematic changes. Note the pad-vs-GPIO trap: **pad 36 = GPIO44, pa
 GPIO43**, per Espressif's out-of-order numbering.
 
 ### 3. Firmware here is a snapshot — verify it's the version that actually runs
-`code.py` here is a copy of `firmware/code_gauge.py` from the private repo. Six modules
+`code.py` here is a copy of `firmware/code_gauge.py` from the private repo. Seven modules
 plus two dial bitmaps, derived from the real import graph:
 
 ```
 code.py  benchmoto_g1_display.py  g1_validation.py
-gauge_pages.py  gauge_renderer.py  g1_persist.py
+gauge_pages.py  gauge_renderer.py  g1_persist.py  g1_time.py
 dials/speed_mph.bmp  dials/speed_kmh.bmp
 ```
 
