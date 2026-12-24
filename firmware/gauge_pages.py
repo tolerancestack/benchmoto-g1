@@ -56,13 +56,14 @@ UNIT_IMPERIAL = "imperial"
 SPEED_DIAL_ARC_START = 210.0   # default for programmatic / *_device dials
 SPEED_DIAL_ARC_SWEEP = 240.0
 
-# Per-unit dial theme: art, MEASURED arc, and whether the art already prints
-# the unit. mph = "speed5" art (assets/speed5_device.bmp, chosen 2026-12-24).
+# Per-unit dial theme: art, MEASURED arc, and the unit sprite under the digits.
+# Both dials are drawn by assets/make_dial.py in the style of the "speed5"
+# art (speed6_{mph,kmh}_device.bmp, chosen 2026-12-24); same arc, same ticks.
 SPEED_DIAL_THEMES = {
     "mph": {"art": "dials/speed_mph.bmp", "arc": (196.0, 212.2),
-            "unit_sprite": "fonts/unit_mph.bmp"},
-    "kmh": {"art": "dials/speed_kmh.bmp", "arc": (210.0, 240.0),
-            "unit_sprite": None},   # the km/h art has "km/h" printed on it
+            "unit_sprite": "fonts/unit_mph.bmp"},   # assets/make_dial.py mph
+    "kmh": {"art": "dials/speed_kmh.bmp", "arc": (196.0, 212.2),
+            "unit_sprite": "fonts/unit_kmh.bmp"},   # assets/make_dial.py
 }
 SPEED_READOUT_Y = CY + 94      # digits sit below the hub, out of the needle's path
 SPEED_STATUS_Y = CY + 185      # GPS dot + battery row
