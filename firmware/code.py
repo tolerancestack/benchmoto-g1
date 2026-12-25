@@ -288,6 +288,27 @@ def update_heading(state):
 # ---------------------------------------------------------------------------
 # Display bring-up (same as code_product.py — inlined to avoid import issues)
 # ---------------------------------------------------------------------------
+_tft = None  # live DotClockFramebuffer, so release_display() can free its pins
+
+
+def release_display():
+    """Release displayio AND deinit the framebuffer.
+
+    On CP 11, release_displays() alone leaves the DotClockFramebuffer holding
+    its pins, so the next bring_up_display() fails with "GPIO2 in use" (the DE
+    pin). That crashed every resume from auto-sleep soak. deinit() frees the
+    pins and stops the dot clock.
+    """
+    global _tft
+    displayio.release_displays()
+    if _tft is not None:
+        try:
+            _tft.deinit()
+        except Exception as e:
+            print("[DISP] framebuffer deinit failed: {!r}".format(e))
+        _tft = None
+
+
 def bring_up_display(i2c):
     """Full ST7701S init + RGB framebuffer. Returns (display, group).
 
@@ -300,6 +321,8 @@ def bring_up_display(i2c):
     from benchmoto_g1_display import (
         IOExpanderSPI, NHD_ASXP_INIT_SEQUENCE, PANEL_FLIP_180_SEQUENCE,
         get_tft_pins_565, get_tft_timings, ground_unused_rgb_lsbs)
+    global _tft
+    release_display()  # free any previous framebuffer's pins (resume path)
 
     # Must happen before the framebuffer starts clocking pixels out.
     held = ground_unused_rgb_lsbs()
@@ -312,9 +335,9 @@ def bring_up_display(i2c):
         spi.write_command(cmd, data)
         if delay_s:
             time.sleep(delay_s)
-    tft = dotclockframebuffer.DotClockFramebuffer(
+    _tft = dotclockframebuffer.DotClockFramebuffer(
         **get_tft_pins_565(), **get_tft_timings())
-    display = framebufferio.FramebufferDisplay(tft, auto_refresh=False)
+    display = framebufferio.FramebufferDisplay(_tft, auto_refresh=False)
     # Software 180 cancels the panel-side flip above. At rotation 180 CP 11's
     # LVGL core renders each dirty area into a stripe buffer and copies the
     # finished result; at rotation 0 it draws layer by layer into the live
@@ -377,7 +400,7 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
         print("[SOAK] panel sleep skipped: {!r}".format(e))
 
     try:
-        displayio.release_displays()
+        release_display()
         print("[SOAK] framebuffer released — dot clock STOPPED")
     except Exception as e:
         print("[SOAK] release_displays failed: {!r}".format(e))
@@ -515,7 +538,7 @@ def shutdown_to_deep_sleep(i2c):
             pass
 
     try:
-        displayio.release_displays()
+        release_display()
     except Exception:
         pass
 

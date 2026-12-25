@@ -208,6 +208,93 @@ class BasePage:
 SPEED_SLOW_ELEMENT_S = 1.0
 
 
+# --- Battery icon drawing -------------------------------------------------
+# Rounded rectangles via a signed-distance function, with coverage quantized
+# to _BAT_LEVELS shades blended against the dial's black background.
+# Index 0 is transparent; index k is the colour at k/_BAT_LEVELS strength.
+_BAT_LEVELS = 4
+_BAT_RADIUS = 5.5       # outer corner radius of the body, px
+_BAT_STROKE = 2.0       # outline thickness, px
+
+
+def _rbox_dist(px, py, x0, y0, x1, y1, r):
+    """Signed distance from (px, py) to a rounded box [x0,x1]x[y0,y1]."""
+    hx = (x1 - x0) / 2.0
+    hy = (y1 - y0) / 2.0
+    r = min(r, hx, hy)
+    qx = abs(px - (x0 + hx)) - (hx - r)
+    qy = abs(py - (y0 + hy)) - (hy - r)
+    ox = qx if qx > 0 else 0.0
+    oy = qy if qy > 0 else 0.0
+    inside = qx if qx > qy else qy
+    return math.sqrt(ox * ox + oy * oy) + (inside if inside < 0 else 0.0) - r
+
+
+def _coverage(d):
+    """Pixel coverage (0..1) from a signed distance at the pixel centre."""
+    c = 0.5 - d
+    return 0.0 if c <= 0 else (1.0 if c >= 1 else c)
+
+
+def _level(c):
+    return int(c * _BAT_LEVELS + 0.5)
+
+
+def _scale_rgb(color, k):
+    """color scaled by k/_BAT_LEVELS, kept on multiples of 8 (RGB565-clean)."""
+    out = 0
+    for shift in (16, 8, 0):
+        ch = (color >> shift) & 0xFF
+        ch = (ch * k // _BAT_LEVELS) & 0xF8
+        out |= ch << shift
+    return out
+
+
+def _set_level_palette(palette, color):
+    for k in range(1, _BAT_LEVELS + 1):
+        palette[k] = _scale_rgb(color, k)
+
+
+def _battery_outline_tilegrid(x, y, w, h, color):
+    """Static outline: rounded body ring plus a rounded positive nub."""
+    nub_w, nub_h = 3, 8
+    bw = w + nub_w
+    bmp = displayio.Bitmap(bw, h, _BAT_LEVELS + 1)
+    s = _BAT_STROKE
+    ny0 = (h - nub_h) / 2.0
+    for j in range(h):
+        py = j + 0.5
+        for i in range(bw):
+            px = i + 0.5
+            outer = _coverage(_rbox_dist(px, py, 0, 0, w, h, _BAT_RADIUS))
+            inner = _coverage(_rbox_dist(px, py, s, s, w - s, h - s,
+                                         _BAT_RADIUS - s))
+            ring = outer - inner
+            # Nub starts at the body's outer edge (no overlap, which would
+            # thicken the right wall).
+            nub = _coverage(_rbox_dist(px, py, w, ny0, bw, ny0 + nub_h,
+                                       1.5))
+            c = ring if ring > nub else nub
+            bmp[i, j] = _level(c)
+    pal = displayio.Palette(_BAT_LEVELS + 1)
+    pal.make_transparent(0)
+    _set_level_palette(pal, color)
+    return displayio.TileGrid(bmp, pixel_shader=pal, x=x, y=y)
+
+
+def _draw_rounded_fill(bmp, fill_w, h):
+    """Redraw the fill bitmap as a rounded bar fill_w px wide."""
+    r = 3.5
+    for j in range(h):
+        py = j + 0.5
+        for i in range(bmp.width):
+            if i >= fill_w + 1:
+                bmp[i, j] = 0
+                continue
+            bmp[i, j] = _level(_coverage(
+                _rbox_dist(i + 0.5, py, 0, 0, fill_w, h, r)))
+
+
 class SpeedPage(BasePage):
     """Speedometer: sweep needle, digital readout, GPS status."""
     name = "speed"
@@ -287,43 +374,28 @@ class SpeedPage(BasePage):
             y=SPEED_STATUS_Y)
         self._group.append(self._gps_dot)
 
-        # Battery bar (outline drawn as rectangles, fill is dynamic)
-        bat_palette = displayio.Palette(1)
-        bat_palette[0] = 0x888888
-        # Battery outline: 40x16 box
+        # Battery icon: 40x16 body + 3x8 nub, rounded corners, antialiased.
+        # Drawn into two small bitmaps (outline once, fill on width change)
+        # instead of five vectorio rectangles.
         self._bat_x = CX - 10
         self._bat_y = SPEED_STATUS_Y - 8
         self._bat_w = 40
         self._bat_h = 16
-        # Outline (top)
-        self._group.append(vectorio.Rectangle(
-            pixel_shader=bat_palette, width=self._bat_w, height=2,
-            x=self._bat_x, y=self._bat_y))
-        # Outline (bottom)
-        self._group.append(vectorio.Rectangle(
-            pixel_shader=bat_palette, width=self._bat_w, height=2,
-            x=self._bat_x, y=self._bat_y + self._bat_h - 2))
-        # Outline (left)
-        self._group.append(vectorio.Rectangle(
-            pixel_shader=bat_palette, width=2, height=self._bat_h,
-            x=self._bat_x, y=self._bat_y))
-        # Outline (right)
-        self._group.append(vectorio.Rectangle(
-            pixel_shader=bat_palette, width=2, height=self._bat_h,
-            x=self._bat_x + self._bat_w - 2, y=self._bat_y))
-        # Nub (positive terminal)
-        self._group.append(vectorio.Rectangle(
-            pixel_shader=bat_palette, width=3, height=8,
-            x=self._bat_x + self._bat_w, y=self._bat_y + 4))
+        self._group.append(_battery_outline_tilegrid(
+            self._bat_x, self._bat_y, self._bat_w, self._bat_h, 0x888888))
 
-        # Battery fill bar (dynamic width)
-        self._bat_fill_palette = displayio.Palette(1)
-        self._bat_fill_palette[0] = 0x00FF00
-        self._bat_fill = vectorio.Rectangle(
-            pixel_shader=self._bat_fill_palette,
-            width=self._bat_w - 6, height=self._bat_h - 6,
-            x=self._bat_x + 3, y=self._bat_y + 3)
-        self._group.append(self._bat_fill)
+        # Fill: inset 3 px inside the outline, rounded ends.
+        self._bat_fill_max = self._bat_w - 6
+        self._bat_fill_h = self._bat_h - 6
+        self._bat_fill_bmp = displayio.Bitmap(
+            self._bat_fill_max, self._bat_fill_h, _BAT_LEVELS + 1)
+        self._bat_fill_palette = displayio.Palette(_BAT_LEVELS + 1)
+        self._bat_fill_palette.make_transparent(0)
+        _set_level_palette(self._bat_fill_palette, 0x00FF00)
+        self._bat_fill_w = 0
+        self._group.append(displayio.TileGrid(
+            self._bat_fill_bmp, pixel_shader=self._bat_fill_palette,
+            x=self._bat_x + 3, y=self._bat_y + 3))
 
     def update(self, state):
         if self._needle is None:
@@ -361,9 +433,10 @@ class SpeedPage(BasePage):
         vbat = getattr(state, "battery_voltage", 3.7) or 3.7
         # Map 3.4V–4.15V to 0–100%
         pct = max(0.0, min(1.0, (vbat - 3.4) / (4.15 - 3.4)))
-        fill_w = max(1, int((self._bat_w - 6) * pct))
-        if self._bat_fill.width != fill_w:
-            self._bat_fill.width = fill_w
+        fill_w = max(2, int(self._bat_fill_max * pct))
+        if self._bat_fill_w != fill_w:
+            _draw_rounded_fill(self._bat_fill_bmp, fill_w, self._bat_fill_h)
+            self._bat_fill_w = fill_w
 
         # Color: green > 40%, yellow 20-40%, red < 20%
         if pct > 0.4:
@@ -373,7 +446,7 @@ class SpeedPage(BasePage):
         else:
             bat_color = 0xFF0000
         if bat_color != self._bat_color:
-            self._bat_fill_palette[0] = bat_color
+            _set_level_palette(self._bat_fill_palette, bat_color)
             self._bat_color = bat_color
 
     def on_long_press(self, state):
