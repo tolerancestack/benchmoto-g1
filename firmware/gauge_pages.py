@@ -34,6 +34,7 @@ from gauge_renderer import (
 )
 
 import vectorio
+import bitmaptools
 from g1_font import AALabel, load_font
 
 
@@ -468,15 +469,41 @@ class SpeedPage(BasePage):
 # ---------------------------------------------------------------------------
 # Compass Page
 # ---------------------------------------------------------------------------
+def _thousands(n):
+    """1240 -> '1,240'. Done by hand: MicroPython format has no ',' option."""
+    sign = "-" if n < 0 else ""
+    digits = str(abs(n))
+    groups = []
+    while len(digits) > 3:
+        groups.insert(0, digits[-3:])
+        digits = digits[:-3]
+    groups.insert(0, digits)
+    return sign + ",".join(groups)
+
+
 class CompassPage(BasePage):
-    """Altitude & Heading page (merges the former Compass + Altitude pages).
+    """Altitude & Heading page: rotating compass card (speed5 style).
 
-    Shows GPS elevation (top) and magnetometer/GPS heading (bottom) on one
-    round face, matching the BenchMoto G1 mock. Class name kept as CompassPage
-    to preserve the page-navigation identity and the 3-axis mag-cal long-press.
+    The card (ticks + labels, dials/compass_card.bmp, drawn by
+    assets/make_compass_mock.py --card-bmp) is rotated by -heading into a
+    canvas with bitmaptools.rotozoom, under a fixed red arrow inside the ring
+    that points up (direction of travel). Centre: cardinal + heading; lower
+    half: GPS elevation. Class name kept as CompassPage to preserve the
+    page-navigation identity and the 3-axis mag-cal long-press.
+
+    Cost [MEASURED 2026-12-25 with a bench timing script, CP 11.0.1,
+    rotation 180]: rotozoom ~130-200 ms plus a ~110 ms refresh, so the card
+    turns at ~3 fps. It is only redrawn when the heading moves by
+    CARD_STEP_DEG, so a steady heading costs nothing. Blocks the main loop
+    while drawing, which is acceptable on this page only.
     """
-
     name = "alt+hdg"
+    CARD_STEP_DEG = 1.0
+    CARD_PATH = "dials/compass_card.bmp"
+    # Card radius is 216 px (speed dial radii); rotate only the square
+    # around it.
+    _CLIP0 = (CX - 220, CY - 220)
+    _CLIP1 = (CX + 220, CY + 220)
 
     def __init__(self, units=None):
         super().__init__()
@@ -485,9 +512,13 @@ class CompassPage(BasePage):
         self._heading_label = None
         self._source_label = None
         self._cardinal_label = None
-        self._cardinal_labels = []
         self._alt_label = None
         self._alt_unit_label = None
+        self._card = None
+        self._canvas = None
+        self._card_heading = None
+        self._cal_color = 0xFFFFFF
+        self._status_clear_at = None
 
     # 8-point compass rose. Index = round(heading / 45) mod 8.
     _CARDINAL_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
@@ -498,61 +529,50 @@ class CompassPage(BasePage):
         return CompassPage._CARDINAL_8[int((heading + 22.5) // 45) % 8]
 
     def build(self):
-        # "ALTITUDE & HEADING" — merged page matching the BenchMoto G1 mock:
-        #   top half   : mountain glyph + big GPS elevation + unit
-        #   divider    : horizontal line across the middle
-        #   bottom half: big cardinal + numeric heading (left) and a small
-        #                static compass arrow (right)
-        # All static geometry + a few text Labels, which is the only thing this
-        # displayio + shared-PSRAM board renders cheaply. A rotating compass
-        # ring was measured at ~474 ms/frame and rejected (see
-        # code_compass_ring_test.py); the small corner arrow is STATIC for the
-        # same reason (a rotating version can be timing-tested separately).
-        bg_bitmap = displayio.Bitmap(480, 480, 1)
-        bg_palette = displayio.Palette(1)
-        bg_palette[0] = 0x000000
-        self._group.append(displayio.TileGrid(bg_bitmap, pixel_shader=bg_palette))
+        from gauge_renderer import _load_indexed_bmp_to_ram
+        loaded = None
+        try:
+            loaded = _load_indexed_bmp_to_ram(self.CARD_PATH)
+        except OSError as e:
+            print("[CMP] card art missing: {!r}".format(e))
+        if loaded is not None:
+            self._card, card_pal = loaded
+            self._canvas = displayio.Bitmap(480, 480, len(card_pal))
+            self._group.append(displayio.TileGrid(self._canvas,
+                                                  pixel_shader=card_pal))
+            self._card_heading = None
+        else:
+            bg = displayio.Bitmap(480, 480, 1)
+            bg_pal = displayio.Palette(1)
+            bg_pal[0] = 0x000000
+            self._group.append(displayio.TileGrid(bg, pixel_shader=bg_pal))
 
-        # --- Horizontal divider across the middle ---
-        div_pal = displayio.Palette(1)
-        div_pal[0] = 0x444444
-        self._group.append(vectorio.Rectangle(
-            pixel_shader=div_pal, width=300, height=3, x=CX - 150, y=CY - 1))
+        # Direction-of-travel arrow: fixed, inside the ring, pointing up.
+        arrow_pal = displayio.Palette(1)
+        arrow_pal[0] = 0xFF3000
+        self._group.append(vectorio.Polygon(
+            pixel_shader=arrow_pal,
+            points=[(0, 0), (-15, 40), (0, 30), (15, 40)],
+            x=CX, y=CY - 128))
 
-        # --- Mountain glyph (top), two simple peaks ---
+        # Mountain glyph beside the elevation.
         peak_pal = displayio.Palette(1)
         peak_pal[0] = 0x888888
-        # Big peak + small peak as filled triangles, sitting above the elevation.
+        my = CY + 74
         self._group.append(vectorio.Polygon(
-            pixel_shader=peak_pal,
-            points=[(0, -18), (-22, 12), (22, 12)], x=CX - 6, y=78))
+            pixel_shader=peak_pal, points=[(-62, 10), (-46, -14), (-30, 10)],
+            x=CX, y=my))
         self._group.append(vectorio.Polygon(
-            pixel_shader=peak_pal,
-            points=[(0, -12), (-15, 12), (15, 12)], x=CX + 20, y=84))
+            pixel_shader=peak_pal, points=[(-44, 10), (-34, -4), (-24, 10)],
+            x=CX, y=my))
 
         if not HAS_LABELS:
-            self._needle = None
-            self._alt_label = None
-            self._alt_unit_label = None
             return
-
-        # --- Top: big GPS elevation + unit ---
-        self._alt_label = AALabel(
-            load_font(60), text="---", color=0xFFFFFF,
-            anchor_point=(0.5, 0.5), anchored_position=(CX, 150))
-        self._group.append(self._alt_label)
-        self._alt_unit_label = AALabel(
-            load_font(28), text="FT", color=0x888888,
-            anchor_point=(0.5, 0.5), anchored_position=(CX, 200))
-        self._group.append(self._alt_unit_label)
-
-        # --- Bottom-left: big cardinal + numeric heading ---
         self._cardinal_label = AALabel(
-            load_font(60), text="--", color=0xFFFFFF,
-            anchor_point=(0.5, 0.5), anchored_position=(CX - 70, CY + 70))
+            load_font(28), text="--", color=0x888888,
+            anchor_point=(0.5, 0.5), anchored_position=(CX, CY - 52))
         self._group.append(self._cardinal_label)
-
-        # Numeric heading. Colour is the HONEST calibration indicator:
+        # Heading colour is the HONEST calibration indicator:
         #   green = a stored hard-iron cal was loaded from NVM
         #   white = running on class-default offsets (uncalibrated)
         _cal_color = 0xFFFFFF
@@ -562,35 +582,45 @@ class CompassPage(BasePage):
                 _cal_color = 0x00FF00
         except Exception:
             pass
+        self._cal_color = _cal_color
         self._heading_label = AALabel(
-            load_font(28), text="---", color=_cal_color,
-            anchor_point=(0.5, 0.5), anchored_position=(CX - 70, CY + 130))
+            load_font(60), text="---", color=_cal_color,
+            anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 2))
         self._group.append(self._heading_label)
-
-        # --- Bottom-right: small STATIC compass arrow (points up = N-up hint) ---
-        needle_pal = displayio.Palette(1)
-        needle_pal[0] = 0xFF3300
-        self._group.append(vectorio.Polygon(
-            pixel_shader=needle_pal,
-            points=[(0, -34), (-14, 20), (0, 10), (14, 20)],
-            x=CX + 80, y=CY + 95))
-
-        # Source (GPS/MAG/STALE) indicator, small, bottom-center.
+        self._alt_label = AALabel(
+            load_font(28), text="---", color=0xFFFFFF,
+            anchor_point=(0.5, 0.5), anchored_position=(CX + 14, my))
+        self._group.append(self._alt_label)
+        self._alt_unit_label = AALabel(
+            load_font(18), text="FT", color=0x888888,
+            anchor_point=(0.5, 0.5), anchored_position=(CX, my + 30))
+        self._group.append(self._alt_unit_label)
+        # Status line, blank in normal use. Mag calibration (long press) and
+        # error states write here.
         self._source_label = AALabel(
-            load_font(18), text="GPS", color=0x888888,
-            anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 180))
+            load_font(18), text="", color=0x888888,
+            anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 40))
         self._group.append(self._source_label)
 
-        # No rotating needle in this layout. Kept as None so update() and any
-        # needle-aware code path degrade cleanly.
-        self._needle = None
+    def _draw_card(self, heading):
+        if self._card is None:
+            return
+        bitmaptools.rotozoom(self._canvas, self._card, ox=CX, oy=CY,
+                             px=CX, py=CY, dest_clip0=self._CLIP0,
+                             dest_clip1=self._CLIP1,
+                             angle=-math.radians(heading), scale=1.0)
+        self._card_heading = heading
 
     def update(self, state):
         if self._heading_label is None:
             return
+        heading = (getattr(state, "heading_active", 0.0) or 0.0) % 360
 
-        heading = getattr(state, "heading_active", 0.0) or 0.0
-        source = getattr(state, "heading_source", "gps")
+        # --- Card: redraw only when the heading has moved enough ---
+        last = self._card_heading
+        if last is None or abs((heading - last + 180) % 360 - 180) >= \
+                self.CARD_STEP_DEG:
+            self._draw_card(heading)
 
         # --- Elevation (GPS) ---
         if self._alt_label is not None:
@@ -600,33 +630,33 @@ class CompassPage(BasePage):
                 alt_val, alt_unit = units.altitude(alt_m)
             else:
                 alt_val, alt_unit = alt_m * 3.28084, "FT"
-            alt_text = "{:.0f}".format(alt_val)
+            alt_text = _thousands(int(round(alt_val)))
             if self._alt_label.text != alt_text:
                 self._alt_label.text = alt_text
             u = alt_unit.upper()
-            if self._alt_unit_label is not None and self._alt_unit_label.text != u:
+            if self._alt_unit_label is not None and \
+                    self._alt_unit_label.text != u:
                 self._alt_unit_label.text = u
 
-        # --- Big cardinal letter ---
+        # --- Cardinal + numeric heading ---
         card = self._cardinal(heading)
-        if self._cardinal_label is not None and self._cardinal_label.text != card:
+        if self._cardinal_label is not None and \
+                self._cardinal_label.text != card:
             self._cardinal_label.text = card
-
-        # --- Numeric heading (integer degrees) ---
-        new_text = "{:.0f}\u00b0".format(heading)
+        new_text = "{:03d}\u00b0".format(int(heading + 0.5) % 360)
         if self._heading_label.text != new_text:
             self._heading_label.text = new_text
+        if self._heading_label.color != self._cal_color:
+            self._heading_label.color = self._cal_color
 
-        if self._source_label:
-            src_text = source.upper()
-            if self._source_label.text != src_text:
-                self._source_label.text = src_text
-                if source == "gps":
-                    self._source_label.color = 0x00FF00
-                elif source == "mag":
-                    self._source_label.color = 0x00AAFF
-                else:
-                    self._source_label.color = 0xFF8800
+        # --- Status line: clear calibration/error messages after 5 s ---
+        if self._source_label is not None and self._source_label.text:
+            now = time.monotonic()
+            if self._status_clear_at is None:
+                self._status_clear_at = now + 5.0
+            elif now >= self._status_clear_at:
+                self._source_label.text = ""
+                self._status_clear_at = None
 
     def on_long_press(self, state):
         """Enter magnetometer calibration mode (3-axis hard-iron).

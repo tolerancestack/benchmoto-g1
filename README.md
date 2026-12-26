@@ -28,7 +28,7 @@ firmware/           CircuitPython firmware (MIT)
   g1_time.py        GPS UTC -> local time with US daylight saving
   g1_font.py        antialiased text (Barlow) for the text pages
   fonts/            Barlow Semi Condensed Bold glyph sheets (SIL OFL, see fonts/OFL.txt)
-  dials/            dial face bitmaps (swap these to restyle the gauge)
+  dials/            dial face and compass card bitmaps (swap these to restyle the gauge)
 hardware/
   gpio_mapping.csv  authoritative pin map — read this before writing firmware
   3D/               enclosure STLs
@@ -98,6 +98,46 @@ before the backlight comes on — a silent dark screen.
   pull-ups, so a floating LSB adds a constant +1 to blue and red.
 - Pad 36 is **GPIO44** and pad 37 is **GPIO43**. Espressif numbers them out of order.
   This has caused real confusion; trust the CSV.
+- **`print()` can freeze the board after a USB unplug.** Once a host has opened the
+  serial console, CircuitPython keeps treating it as connected (the ESP32-S3 can't detect
+  the unplug), and `print()` blocks when the 1 KB output buffer fills
+  ([CircuitPython #10814](https://github.com/adafruit/circuitpython/issues/10814)).
+  `code.py` replaces `print` with a version that drops output when more than 256 bytes
+  are waiting. Do the same in your own firmware.
+
+## Using it
+
+**Startup.** The screen stays dark or dim for 10 seconds to a few minutes while the GPS
+gets a fix, because the display's pixel clock blocks GPS acquisition (erratum 1). Then
+the gauge lights up.
+
+**Pages:** speed, altitude and heading (a rotating compass card under a fixed arrow),
+trip, clock, GPS diagnostics.
+
+**Right button (IO0):**
+
+| Press | Action |
+|---|---|
+| Short | Next page |
+| Hold 1.5 s on Speed | Toggle mph / km/h |
+| Hold 1.5 s on Altitude & Heading | Compass calibration: tumble the gauge in all directions for 20 s |
+| Hold 1.5 s on Trip | Reset the trip |
+| Hold 5 s | Shut down to deep sleep (press to wake) |
+
+**Left button (IO40), on USB only:** start a GPS soak. The screen goes dark with a dim
+glow while the GPS keeps tracking satellites and refreshing its orbit data. Any button
+press, or unplugging, brings the screen back.
+
+**Auto-sleep.** After 5 minutes with no movement or button press, the gauge soaks the
+same way. On battery it then goes to deep sleep 10 minutes later. On USB it keeps
+soaking until unplugged, then sleeps 10 minutes after that. The GPS module saves its
+orbit data to its own flash during soak and at shutdown, so even a battery pull gives a
+quick restart.
+
+**Heading source.** Stopped, the heading comes from the magnetometer (flat only; there
+is no tilt compensation). Once you are moving at 5 km/h or more for 4 seconds with a GPS
+fix, it switches to GPS course. A green heading number means a compass calibration is
+stored.
 
 ## Known issues and errata
 
@@ -157,12 +197,15 @@ offset stored in NVM (default US Central, UTC−6). There is no on-device time-z
 yet; change the default in `g1_persist.init_defaults()`. Outside the US, or in Arizona,
 the DST rule is wrong for you — pass `dst=False` to `g1_time.local_time()` in `ClockPage.update()`.
 
-**Also:** deep sleep draws ~40 mA rather than microamps, because the ESP32-S3's LCD
-peripheral power domain doesn't fully gate once the dot-clock framebuffer has been used.
-With erratum 2, standby current is the weakest part of this revision. Note that once
-erratum 2's fix is built, deep sleep will likely become a true power-off instead, since
-GPIO43 is not RTC-capable and won't hold the latch through sleep — good for drain, but a
-button press becomes a cold boot with full GPS reacquisition.
+**Also:** standby current on Rev2 is not fully characterised. An early bench reading of
+deep sleep was ~40 mA, attributed to the ESP32-S3's LCD peripheral power domain not gating
+once the dot-clock framebuffer has been used, but in real use a unit left unused for a
+couple of weeks still boots with charge left, which implies a few mA at most on the
+2000 mAh cell. With no true off state (erratum 2) it still drains slowly, so charge it
+periodically if it sits. Once erratum 2's fix is built, deep sleep will likely become a
+true power-off instead, since GPIO43 is not RTC-capable and won't hold the latch through
+sleep. That is good for drain, but a button press becomes a full reboot; the GPS restarts
+from the orbit data it saved to its own flash rather than from scratch.
 
 ## Licensing
 

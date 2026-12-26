@@ -39,6 +39,34 @@ import alarm
 # ---------------------------------------------------------------------------
 gc.collect()
 #gc.disable()
+# ---------------------------------------------------------------------------
+# Non-blocking print. Once a host has opened the serial console, CircuitPython
+# treats it as connected until the host drops DTR, and print() then BLOCKS
+# whenever the USB output buffer is full (CircuitPython #10814). The ESP32-S3
+# can't detect a USB unplug, so pulling the cable with a console open froze
+# the whole main loop (screen and buttons) until it was plugged back in.
+# Reproduced 2026-12-26. A reading host drains the buffer within milliseconds,
+# so a backlog means nobody is reading: drop the message instead of blocking.
+# Lines are well under PRINT_BACKLOG_MAX, and the buffer held dozens of lines
+# before blocking in the reproduction, so a write that passes this check fits.
+# ---------------------------------------------------------------------------
+PRINT_BACKLOG_MAX = 256    # bytes waiting in the USB console buffer
+try:
+    import builtins
+    import usb_cdc
+    _console = usb_cdc.console
+    _real_print = builtins.print
+    if _console is not None:
+        def _guarded_print(*args, **kwargs):
+            try:
+                if _console.out_waiting > PRINT_BACKLOG_MAX:
+                    return
+            except Exception:
+                pass
+            _real_print(*args, **kwargs)
+        builtins.print = _guarded_print
+except ImportError:
+    pass
 import busio
 import displayio
 import microcontroller
@@ -110,7 +138,9 @@ NVM_SETTLE_S = 0.08            # dark hold after a flush (~2 frames) before fade
 # longer leash than battery. Any movement or button press resets the clock;
 # during soak, a button press or USB-state change also cancels back to the UI.
 INACTIVITY_SOAK_S = 300.0          # 5 min idle -> stage 1 (both USB and battery)
-INACTIVITY_SLEEP_USB_S = 1800.0    # 30 min total idle -> deep sleep, on USB
+INACTIVITY_SLEEP_USB_S = 1800.0    # unused since 2026-12-25: on USB the auto-soak holds
+                                   # (GPS keeps tracking while charging) and the battery
+                                   # countdown starts only once USB is removed
 INACTIVITY_SLEEP_BATT_S = 900.0    # 15 min total idle -> deep sleep, on battery
 
 # --- Trip accumulation sanity bounds ----------------------------------------
@@ -164,7 +194,7 @@ SPEED_SANITY_MAX_KMH = 400.0  # reject RMC speed samples above this as parse
 # ESP32 GPIO routed to USB_OTG_VBUSVALID. (2) CircuitPython does not implement
 # self-powered VBUS monitoring at all, so even a Rev3 VBUS->GPIO wire would
 # need a custom CP build or ESP-IDF/Arduino. Pragmatic Rev3 fix: expose the
-# reset button externally. See project-context.md (2026-09-02 entry).
+# reset button externally. (Investigated 2026-09-02.)
 USB_REENUM_ENABLED = False     # dead end on Rev2 -- see comment above
 USB_REENUM_USE_RESET = False   # (unused while disabled)
 USB_POLL_HZ = 20.0             # (unused while disabled)
@@ -213,6 +243,7 @@ class GaugeState:
         # GPS
         self.speed_kmh = 0.0
         self.speed_smoothed = 0.0
+        self.moving_confirmed = False
         self.heading_gps = 0.0
         self.latitude = None
         self.longitude = None
@@ -254,18 +285,61 @@ class GaugeState:
 # ---------------------------------------------------------------------------
 # Heading source selection (GPS moving, mag stationary)
 # ---------------------------------------------------------------------------
-HEADING_SPEED_THRESHOLD = 2.0   # km/h
+HEADING_SPEED_THRESHOLD = 2.0   # km/h (unused since the motion gate; kept for reference)
+# Motion gate: one shared rule for "really moving". With marginal GPS signal a
+# stationary unit reports phantom speeds (6.2 km/h raw seen on the bench,
+# 2026-12-25), which froze the compass on GPS course and added phantom trip
+# distance and max speed. Moving = fix + smoothed speed >= MOVE_SPEED_KMH held
+# for MOVE_CONFIRM_S. Stopped = smoothed speed below SPEED_ZERO_THRESHOLD.
+MOVE_SPEED_KMH = 5.0
+MOVE_CONFIRM_S = 4.0
 HEADING_HYSTERESIS_S = 3.0
 
 _heading_source_switch_time = 0.0
+_heading_was_moving = False
+_move_candidate_since = None
+
+
+def update_motion_gate(state, now):
+    """Set state.moving_confirmed from fix + sustained speed. Returns
+    (confirmed, candidate): candidate is True while the speed is high but not
+    yet held long enough."""
+    global _move_candidate_since
+    fast = state.gps_fix and state.speed_smoothed >= MOVE_SPEED_KMH
+    if state.moving_confirmed:
+        if state.speed_smoothed < SPEED_ZERO_THRESHOLD or not state.gps_fix:
+            state.moving_confirmed = False
+            _move_candidate_since = None
+            print("[MOVE] stopped (speed {:.1f} km/h, fix {})".format(
+                state.speed_smoothed, state.gps_fix))
+        return state.moving_confirmed, False
+    if not fast:
+        _move_candidate_since = None
+        return False, False
+    if _move_candidate_since is None:
+        _move_candidate_since = now
+    if now - _move_candidate_since >= MOVE_CONFIRM_S:
+        state.moving_confirmed = True
+        _move_candidate_since = None
+        print("[MOVE] moving confirmed (speed {:.1f} km/h)".format(
+            state.speed_smoothed))
+        return True, False
+    return False, True
 
 
 def update_heading(state):
     """Select heading source based on speed. Applies hysteresis."""
-    global _heading_source_switch_time
+    global _heading_source_switch_time, _heading_was_moving
     now = time.monotonic()
-
-    moving = state.speed_smoothed >= HEADING_SPEED_THRESHOLD
+    before = state.heading_source
+    moving = state.moving_confirmed
+    if moving != _heading_was_moving:
+        print("[HDG] {} (speed {:.1f} km/h, raw {:.1f}, fix {}) -> heading "
+              "follows {}".format("moving" if moving else "stopped",
+                                  state.speed_smoothed, state.speed_kmh,
+                                  state.gps_fix, "GPS course" if moving
+                                  else "magnetometer"))
+        _heading_was_moving = moving
 
     if moving:
         if state.heading_source != "gps":
@@ -283,8 +357,10 @@ def update_heading(state):
         else:
             state.heading_source = "stale"
             # Keep last heading_active value
-
-
+    if state.heading_source != before:
+        print("[HDG] source {} -> {} (speed {:.1f} km/h, fix {}, mag_ok {})"
+              .format(before, state.heading_source, state.speed_smoothed,
+                      state.gps_fix, state.mag_available))
 # ---------------------------------------------------------------------------
 # Display bring-up (same as code_product.py — inlined to avoid import issues)
 # ---------------------------------------------------------------------------
@@ -357,7 +433,23 @@ def bring_up_display(i2c):
 # ---------------------------------------------------------------------------
 # GPS ephemeris soak (charge-time mode)
 # ---------------------------------------------------------------------------
-def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
+# Save the GPS module's navigation data (ephemeris, EASY/EPOC predictions) from
+# its RTC RAM to its own flash, so a battery pull is a warm start instead of a
+# cold one [VERIFIED — LC76G AGNSS app note V1.1 §3.4.1, $PAIR511*3F]. This is
+# the GPS module's flash, not the ESP32's, so it does not disturb the display.
+SOAK_NAV_SAVE_S = 1800.0   # re-save every 30 min during a long soak
+
+
+def gps_save_nav(uart, why):
+    try:
+        uart.write(b"$PAIR511*3F\r\n")
+        print("[GPS] nav data saved to module flash ({})".format(why))
+    except Exception as e:
+        print("[GPS] nav save failed: {!r}".format(e))
+
+
+def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None,
+             usb_hold=False):
     """Stop the dot clock and let the GPS collect ephemeris while charging.
 
     Returns a reason string: "button", "usb_lost", or "sleep_timeout".
@@ -366,6 +458,9 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
     elapsed in soak, so the caller can proceed to deep sleep. Used by the
     auto-sleep path (stage 2). None = soak indefinitely (manual charge-time
     soak), exiting only on button or USB removal.
+    usb_hold: auto-sleep on USB. The sleep_after_s countdown is held while USB
+    is present (keep tracking satellites while charging) and starts when USB
+    is removed.
 
     WHY NOT LIGHT SLEEP (deliberate, not an oversight):
       1. This mode only runs on USB, so power draw is not the constraint --
@@ -437,7 +532,10 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
     from benchmoto_g1_display import charge_state
 
     started = time.monotonic()
+    timeout_from = started
+    usb_seen = True
     next_poll = started
+    next_nav_save = None     # first save once a fix is held
     next_status = started + SOAK_STATUS_S
     best_sats = 0
 
@@ -466,15 +564,35 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
             # toward deep sleep and battery operation is expected, so we do NOT
             # bail on "no USB" — that was the bug that made battery auto-soak
             # resume the UI a few seconds after dimming.
-            if sleep_after_s is None:
+            if sleep_after_s is None or usb_hold:
                 try:
                     _charging, usb = charge_state(i2c)
-                    if not usb:
-                        print("[SOAK] USB removed after {:.0f}s — resuming UI".format(
-                            now - started))
-                        return "usb_lost"
                 except Exception:
-                    pass
+                    usb = True
+                if sleep_after_s is None and not usb:
+                    print("[SOAK] USB removed after {:.0f}s — resuming UI".format(
+                        now - started))
+                    if gps.fix:
+                        gps_save_nav(gps._uart, "soak exit")
+                    return "usb_lost"
+                if usb_hold:
+                    # Countdown runs only while unplugged; replugging pauses it
+                    # again (charging -> keep tracking).
+                    if usb:
+                        if not usb_seen:
+                            print("[SOAK] USB back — holding soak")
+                        timeout_from = now
+                    elif usb_seen:
+                        print("[SOAK] USB removed — deep sleep in {:.0f}s".format(
+                            sleep_after_s))
+                    usb_seen = usb
+            # Periodic nav-data save while a fix is held.
+            if gps.fix and gps._uart is not None:
+                if next_nav_save is None:
+                    next_nav_save = now + 30.0   # let it settle after the fix
+                elif now >= next_nav_save:
+                    gps_save_nav(gps._uart, "soak")
+                    next_nav_save = now + SOAK_NAV_SAVE_S
 
         if now >= next_status:
             next_status = now + SOAK_STATUS_S
@@ -494,11 +612,13 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
             while not btn_boot.value or not btn_left.value:
                 time.sleep(0.02)
             time.sleep(0.05)
+            if gps.fix and gps._uart is not None:
+                gps_save_nav(gps._uart, "soak exit")
             return "button"
 
         # Stage-2 auto-sleep: if a soak timeout was given (auto-sleep path) and
         # it has elapsed, hand control back so the caller can deep-sleep.
-        if sleep_after_s is not None and (now - started) >= sleep_after_s:
+        if sleep_after_s is not None and (now - timeout_from) >= sleep_after_s:
             print("[SOAK] inactivity timeout ({:.0f}s) — going to deep sleep".format(
                 now - started))
             return "sleep_timeout"
@@ -509,7 +629,7 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None):
 # ---------------------------------------------------------------------------
 # Shutdown to deep sleep
 # ---------------------------------------------------------------------------
-def shutdown_to_deep_sleep(i2c):
+def shutdown_to_deep_sleep(i2c, gps=None):
     """Power down all peripherals and enter deep sleep. Wake on IO0."""
     print("[PWR] Shutting down...")
 
@@ -549,20 +669,30 @@ def shutdown_to_deep_sleep(i2c):
     except Exception:
         pass
 
-    # GPS backup mode + hold reset
+    # GPS: save nav data to module flash, then backup mode + hold reset.
+    # Reuse the parser's UART when we have it: opening a second UART on the
+    # same pins fails ("GPIO39 in use"), which used to skip both commands.
     try:
-        gps_uart = busio.UART(
-            microcontroller.pin.GPIO38, microcontroller.pin.GPIO39,
-            baudrate=115200, timeout=0.1, receiver_buffer_size=512,
-        )
+        own = gps is None or gps._uart is None
+        if own:
+            gps_uart = busio.UART(
+                microcontroller.pin.GPIO38, microcontroller.pin.GPIO39,
+                baudrate=115200, timeout=0.1, receiver_buffer_size=512,
+            )
+        else:
+            gps_uart = gps._uart
         while gps_uart.in_waiting:
             gps_uart.read(gps_uart.in_waiting)
             time.sleep(0.01)
+        gps_uart.write(b"$PAIR511*3F\r\n")    # nav data -> module flash
+        time.sleep(0.5)
+        print("[GPS] nav data saved to module flash (shutdown)")
         gps_uart.write(b"$PAIR650,0*25\r\n")
         time.sleep(0.5)
-        gps_uart.deinit()
-    except Exception:
-        pass
+        if own:
+            gps_uart.deinit()
+    except Exception as e:
+        print("[PWR] GPS save/backup skipped: {!r}".format(e))
 
     try:
         while not i2c.try_lock():
@@ -843,7 +973,7 @@ def main():
                     btn.deinit()
                     vbat_sampler.deinit()
                     bl.deinit()
-                    shutdown_to_deep_sleep(i2c)
+                    shutdown_to_deep_sleep(i2c, gps)
                     return
             else:
                 press_start_acq = None
@@ -950,6 +1080,8 @@ def main():
     press_handled = False
     trip_last_pos = None
     trip_last_time = None   # monotonic time of last accepted position sample
+    trip_pending_m = 0.0    # distance held while the motion gate confirms
+    trip_pending_s = 0.0
     trip_last_alt = None
 
     # Auto-sleep: monotonic time of last "meaningful activity" (movement above
@@ -1010,8 +1142,9 @@ def main():
             # the smoothed speed is below the noise threshold.
             if state.speed_smoothed < SPEED_ZERO_THRESHOLD:
                 state.speed_smoothed = 0.0
-            else:
-                # Meaningful movement resets the auto-sleep inactivity clock.
+            moving_ok, moving_pending = update_motion_gate(state, now)
+            if moving_ok:
+                # Confirmed movement resets the auto-sleep inactivity clock.
                 last_active = now
 
             # Heading from GPS course over ground
@@ -1028,7 +1161,6 @@ def main():
                             111320.0 * math.cos(math.radians(gps.latitude)))
                     dist = math.sqrt(dlat * dlat + dlon * dlon)
 
-                    moving = state.speed_smoothed >= SPEED_ZERO_THRESHOLD
                     max_plausible = TRIP_MAX_SPEED_MPS * dt
 
                     if dt > TRIP_GAP_S:
@@ -1040,15 +1172,23 @@ def main():
                         # glitch/garbage fix. Reject (this is the explosion fix).
                         print("[TRIP] rejected {:.0f}m jump in {:.2f}s (glitch)".format(
                             dist, dt))
-                    elif moving and dist > TRIP_MIN_MOVE_M:
-                        # Genuine movement: accrue distance and moving time.
-                        state.trip_distance_m += dist
-                        state.trip_moving_time_s += dt
+                    elif moving_ok and dist > TRIP_MIN_MOVE_M:
+                        # Confirmed movement: accrue, plus anything held back
+                        # while the gate was confirming.
+                        state.trip_distance_m += dist + trip_pending_m
+                        state.trip_moving_time_s += dt + trip_pending_s
+                        trip_pending_m = trip_pending_s = 0.0
+                    elif moving_pending and dist > TRIP_MIN_MOVE_M:
+                        # Not confirmed yet: hold it until we know.
+                        trip_pending_m += dist
+                        trip_pending_s += dt
+                if not (moving_ok or moving_pending):
+                    trip_pending_m = trip_pending_s = 0.0
                 trip_last_pos = (gps.latitude, gps.longitude)
                 trip_last_time = now
 
             # Max speed
-            if state.speed_smoothed > state.trip_max_speed:
+            if moving_ok and state.speed_smoothed > state.trip_max_speed:
                 state.trip_max_speed = state.speed_smoothed
 
             # Heading source selection (GPS when moving, mag when stopped)
@@ -1105,7 +1245,11 @@ def main():
             mag.read()
             if mag.ok:
                 state.heading_mag = mag.heading
+                if not state.mag_available:
+                    print("[HDG] mag reads OK")
                 state.mag_available = True
+            elif state.mag_available:
+                print("[HDG] mag read FAILED (heading_mag held)")
 
             baro.read()
             if baro.ok:
@@ -1138,7 +1282,7 @@ def main():
                 btn_left.deinit()
                 vbat_sampler.deinit()
                 bl.deinit()
-                shutdown_to_deep_sleep(i2c)
+                shutdown_to_deep_sleep(i2c, gps)
                 return
 
         # --- Trip save on stop + 30-min backstop (see NVM write policy) ---
@@ -1164,19 +1308,23 @@ def main():
         # last_active above. gps_soak() itself returns early on a button press
         # or USB-state change, which cancels back to the live UI.
         if (now - last_active) >= INACTIVITY_SOAK_S:
-            sleep_total = (INACTIVITY_SLEEP_USB_S if state.usb_connected
-                           else INACTIVITY_SLEEP_BATT_S)
-            # Stage-2 timeout passed to soak = remaining time until the total
-            # idle budget is spent (soak measures from its own start).
-            soak_budget = sleep_total - INACTIVITY_SOAK_S
-            print("[SLEEP] {:.0f}s idle — stage 1 (soak). Deep sleep in {:.0f}s "
-                  "more ({}).".format(now - last_active, soak_budget,
-                                      "USB" if state.usb_connected else "batt"))
+            # Stage-2 timeout passed to soak = remaining battery idle budget.
+            # On USB the soak holds that countdown while USB is present, so
+            # the GPS keeps tracking while charging; it starts on unplug.
+            soak_budget = INACTIVITY_SLEEP_BATT_S - INACTIVITY_SOAK_S
+            on_usb = state.usb_connected
+            if on_usb:
+                print("[SLEEP] {:.0f}s idle — stage 1 (soak). On USB: soak "
+                      "until unplugged, then deep sleep after {:.0f}s.".format(
+                          now - last_active, soak_budget))
+            else:
+                print("[SLEEP] {:.0f}s idle — stage 1 (soak). Deep sleep in "
+                      "{:.0f}s more (batt).".format(now - last_active,
+                                                    soak_budget))
             # Persist trip before touching the display (soak releases it).
             save_all(state, pm, units, "shutdown")
-
             reason = gps_soak(i2c, gps, bl, btn, btn_left,
-                              sleep_after_s=soak_budget)
+                              sleep_after_s=soak_budget, usb_hold=on_usb)
 
             if reason == "sleep_timeout":
                 # Stage 2: deep sleep. Trip already saved above; save once more
@@ -1187,7 +1335,7 @@ def main():
                 btn_left.deinit()
                 vbat_sampler.deinit()
                 bl.deinit()
-                shutdown_to_deep_sleep(i2c)
+                shutdown_to_deep_sleep(i2c, gps)
                 return
 
             # Otherwise the user cancelled (button) or USB changed — resume UI.
@@ -1273,7 +1421,7 @@ def main():
                     btn_left.deinit()
                     vbat_sampler.deinit()
                     bl.deinit()
-                    shutdown_to_deep_sleep(i2c)
+                    shutdown_to_deep_sleep(i2c, gps)
                     return
                 elif held_ms >= LONG_PRESS_MS and not press_handled:
                     # 1.5s hold → page-specific action (if any)
