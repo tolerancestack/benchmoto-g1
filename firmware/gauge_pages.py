@@ -898,6 +898,15 @@ class CompassPage(BasePage):
 # ---------------------------------------------------------------------------
 # Trip Page
 # ---------------------------------------------------------------------------
+# Trip layout, kept inside the round panel (same numbers as
+# assets/make_page_faces.py).
+TRIP_TITLE_Y = 100
+TRIP_ROWS_Y = (150, 190, 230, 270, 310)
+TRIP_DIVIDERS_Y = (170, 210, 250, 290)
+TRIP_X0, TRIP_X1 = 118, 362
+TRIP_HINT_Y = 372
+
+
 class TripPage(BasePage):
     """Trip computer: distance, time, avg speed, max speed, elevation gain."""
 
@@ -913,6 +922,13 @@ class TripPage(BasePage):
         bg_palette = displayio.Palette(1)
         bg_palette[0] = 0x000000
         self._group.append(displayio.TileGrid(bg_bitmap, pixel_shader=bg_palette))
+        # Faint dividers between the rows (assets/make_page_faces.py mock).
+        div_pal = displayio.Palette(1)
+        div_pal[0] = 0x282828
+        for y in TRIP_DIVIDERS_Y:
+            self._group.append(vectorio.Rectangle(
+                pixel_shader=div_pal, width=TRIP_X1 - TRIP_X0, height=2,
+                x=TRIP_X0, y=y - 1))
 
         if not HAS_LABELS:
             return
@@ -920,32 +936,32 @@ class TripPage(BasePage):
         # Title
         title = AALabel(
             load_font(28), text="TRIP", color=0xFFFFFF,
-            anchor_point=(0.5, 0.0), anchored_position=(CX, 60))
+            anchor_point=(0.5, 0.5), anchored_position=(CX, TRIP_TITLE_Y))
         self._group.append(title)
 
         # Data fields
         fields = [
-            ("dist", "DIST:", "---", 140),
-            ("time", "TIME:", "00:00:00", 180),
-            ("avg", "AVG:", "---", 220),
-            ("max", "MAX:", "---", 260),
-            ("elev", "ELEV:", "---", 300),
+            ("dist", "DIST:", "---", TRIP_ROWS_Y[0]),
+            ("time", "TIME:", "00:00:00", TRIP_ROWS_Y[1]),
+            ("avg", "AVG:", "---", TRIP_ROWS_Y[2]),
+            ("max", "MAX:", "---", TRIP_ROWS_Y[3]),
+            ("elev", "ELEV:", "---", TRIP_ROWS_Y[4]),
         ]
         for key, prefix, default, y in fields:
             pfx = AALabel(
                 load_font(28), text=prefix, color=0x888888,
-                anchor_point=(0.0, 0.5), anchored_position=(100, y))
+                anchor_point=(0.0, 0.5), anchored_position=(TRIP_X0, y))
             self._group.append(pfx)
             val = AALabel(
                 load_font(28), text=default, color=0xFFFFFF,
-                anchor_point=(1.0, 0.5), anchored_position=(380, y))
+                anchor_point=(1.0, 0.5), anchored_position=(TRIP_X1, y))
             self._group.append(val)
             self._labels[key] = val
 
         # Reset hint
         hint = AALabel(
             load_font(18), text="HOLD TO RESET", color=0x555555,
-            anchor_point=(0.5, 1.0), anchored_position=(CX, 420))
+            anchor_point=(0.5, 0.5), anchored_position=(CX, TRIP_HINT_Y))
         self._group.append(hint)
 
     def update(self, state):
@@ -1079,35 +1095,122 @@ class AltitudePage(BasePage):
 # ---------------------------------------------------------------------------
 # Clock Page
 # ---------------------------------------------------------------------------
-class ClockPage(BasePage):
-    """GPS-derived time display."""
+def _hand_points(angle_deg, length, tail, width):
+    """Tapered hand polygon around (0, 0); angle 0 = 12 o'clock, clockwise."""
+    a = math.radians(angle_deg)
+    ux, uy = math.sin(a), -math.cos(a)
+    px, py = -uy * width / 2, ux * width / 2
+    tx, ty = ux * length, uy * length
+    bx, by = -ux * tail, -uy * tail
+    return [(int(bx + px), int(by + py)),
+            (int(tx + px * 0.35), int(ty + py * 0.35)),
+            (int(tx - px * 0.35), int(ty - py * 0.35)),
+            (int(bx - px), int(by - py))]
 
+
+_WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+
+
+def _weekday(y, m, d):
+    """0 = Monday. Sakamoto's method."""
+    t = (0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4)
+    if m < 3:
+        y -= 1
+    return (y + y // 4 - y // 100 + y // 400 + t[m - 1] + d + 6) % 7
+
+
+class ClockPage(BasePage):
+    """GPS-derived time: analog hands on a speed5-style face, or digital.
+
+    Long press toggles the style; the choice is stored in NVM
+    (g1_persist.get/set_clock_style). The face is dials/clock_face.bmp from
+    assets/make_page_faces.py device.
+    """
     name = "clock"
+    FACE_PATH = "dials/clock_face.bmp"
 
     def __init__(self, utc_offset=-6.0):
         super().__init__()
         self._utc_offset = utc_offset
         self._time_label = None
         self._date_label = None
+        self._analog = None
+        self._digital = None
+        self._hands = None
+        self._day_label = None
+        self._shown = None
+        self._style = "analog"
+        try:
+            import g1_persist
+            self._style = g1_persist.get_clock_style()
+        except Exception:
+            pass
 
     def build(self):
+        from gauge_renderer import _load_indexed_bmp_to_ram
         bg_bitmap = displayio.Bitmap(480, 480, 1)
         bg_palette = displayio.Palette(1)
         bg_palette[0] = 0x000000
         self._group.append(displayio.TileGrid(bg_bitmap, pixel_shader=bg_palette))
 
-        if not HAS_LABELS:
-            return
+        # --- Analog: face, day/date, hands, hub ---
+        self._analog = displayio.Group()
+        face = None
+        try:
+            face = _load_indexed_bmp_to_ram(self.FACE_PATH)
+        except OSError as e:
+            print("[CLK] face art missing: {!r}".format(e))
+        if face is not None:
+            self._analog.append(displayio.TileGrid(face[0], pixel_shader=face[1]))
+        if HAS_LABELS:
+            self._day_label = AALabel(
+                load_font(28), text="", color=0x888888,
+                anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 70))
+            self._analog.append(self._day_label)
+        white = displayio.Palette(1)
+        white[0] = 0xFFFFFF
+        red = displayio.Palette(1)
+        red[0] = 0xFF3000
+        hub = displayio.Palette(1)
+        hub[0] = 0x282828
+        self._hands = []
+        for length, tail, width, pal in ((110, 18, 12, white),   # hour
+                                         (165, 22, 9, white),    # minute
+                                         (178, 30, 4, red)):     # second
+            poly = vectorio.Polygon(pixel_shader=pal,
+                                    points=_hand_points(0, length, tail, width),
+                                    x=CX, y=CY)
+            self._hands.append((poly, length, tail, width))
+            self._analog.append(poly)
+        self._analog.append(vectorio.Circle(pixel_shader=hub, radius=12,
+                                            x=CX, y=CY))
+        self._group.append(self._analog)
 
-        self._time_label = AALabel(
-            load_font(60), text="--:--:--", color=0xFFFFFF,
-            anchor_point=(0.5, 0.5), anchored_position=(CX, CY - 20))
-        self._group.append(self._time_label)
+        # --- Digital: the original layout ---
+        self._digital = displayio.Group()
+        if HAS_LABELS:
+            self._time_label = AALabel(
+                load_font(60), text="--:--:--", color=0xFFFFFF,
+                anchor_point=(0.5, 0.5), anchored_position=(CX, CY - 20))
+            self._digital.append(self._time_label)
+            self._date_label = AALabel(
+                load_font(28), text="----/--/--", color=0x888888,
+                anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 40))
+            self._digital.append(self._date_label)
+        self._group.append(self._digital)
+        self._apply_style()
 
-        self._date_label = AALabel(
-            load_font(28), text="----/--/--", color=0x888888,
-            anchor_point=(0.5, 0.5), anchored_position=(CX, CY + 40))
-        self._group.append(self._date_label)
+    def _apply_style(self):
+        analog = self._style == "analog"
+        if self._analog is not None:
+            self._analog.hidden = not analog
+        if self._digital is not None:
+            self._digital.hidden = analog
+        self._shown = None   # force a redraw in the new style
+
+    def _set_hand(self, i, angle):
+        poly, length, tail, width = self._hands[i]
+        poly.points = _hand_points(angle, length, tail, width)
 
     def update(self, state):
         # UTC from GPS -> local, with US daylight saving and the local date
@@ -1116,22 +1219,52 @@ class ClockPage(BasePage):
         import g1_time
         utc = getattr(state, "utc_time", None)
         ymd = g1_time.parse_rmc_date(getattr(state, "date_raw", None))
-        if not utc or not self._time_label:
+        if not utc:
             return
-        h, m, s = utc
+        h, m, sec = utc
         if ymd and ymd[0] >= 2020:
-            y, mo, d, h, m, s, _dst = g1_time.local_time(
-                ymd[0], ymd[1], ymd[2], h, m, s, self._utc_offset)
+            y, mo, d, h, m, sec, _dst = g1_time.local_time(
+                ymd[0], ymd[1], ymd[2], h, m, sec, self._utc_offset)
             date_text = "{}/{:02d}/{:02d}".format(y, mo, d)
+            day_text = "{} {}".format(_WEEKDAYS[_weekday(y, mo, d)], d)
         else:
             # No valid date yet: can't know DST, show standard time.
             h = int((h + self._utc_offset) % 24)
-            date_text = None
-        new_text = "{:02d}:{:02d}:{:02d}".format(h, m, s)
-        if self._time_label.text != new_text:
-            self._time_label.text = new_text
-        if date_text and self._date_label and self._date_label.text != date_text:
-            self._date_label.text = date_text
+            date_text = day_text = None
+        now = (h, m, sec)
+        if now == self._shown:
+            return
+        if self._style == "analog" and self._hands:
+            last = self._shown
+            if last is None or last[:2] != now[:2]:
+                self._set_hand(0, (h % 12) * 30 + m * 0.5)
+                self._set_hand(1, m * 6 + sec * 0.1)
+            elif sec % 10 == 0:
+                self._set_hand(1, m * 6 + sec * 0.1)
+            self._set_hand(2, sec * 6)
+            if day_text and self._day_label and self._day_label.text != day_text:
+                self._day_label.text = day_text
+        elif self._time_label is not None:
+            new_text = "{:02d}:{:02d}:{:02d}".format(h, m, sec)
+            if self._time_label.text != new_text:
+                self._time_label.text = new_text
+            if date_text and self._date_label and \
+                    self._date_label.text != date_text:
+                self._date_label.text = date_text
+        self._shown = now
+
+    def on_long_press(self, state):
+        """Toggle analog / digital and remember the choice."""
+        self._style = "digital" if self._style == "analog" else "analog"
+        try:
+            import g1_persist
+            g1_persist.set_clock_style(self._style)
+        except Exception as e:
+            print("[CLK] style save failed: {!r}".format(e))
+        print("[CLK] style -> {}".format(self._style))
+        self._apply_style()
+        self.update(state)
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1257,6 +1390,11 @@ class PageManager:
     def next_page(self):
         """Advance to next page (wraps around)."""
         self._current_idx = (self._current_idx + 1) % len(self._pages)
+        self._display.root_group = self.current_page.group
+
+    def prev_page(self):
+        """Go back one page (wraps around)."""
+        self._current_idx = (self._current_idx - 1) % len(self._pages)
         self._display.root_group = self.current_page.group
 
     def set_page(self, index):

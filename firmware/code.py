@@ -1,19 +1,21 @@
 """BenchMoto G1 — Gauge UI Firmware (v2)
 
-Replaces the text-based UI with analog gauge pages:
-  1. Speed   — sweep needle + digital readout
-  2. Compass — heading pointer + cardinals
-  3. Trip    — stats dashboard
-  4. Altitude — baro reading
-  5. Clock   — GPS time
+Pages:
+  1. Speed               — sweep needle + digital readout
+  2. Altitude & Heading  — rotating compass card + GPS elevation
+  3. Trip                — stats dashboard
+  4. Clock               — analog hands or digital (long press toggles)
+  5. GPS                 — diagnostics
 
-Same power lifecycle as code_product.py:
-  Boot → battery check → quiet GPS acquisition → display on → main loop → sleep
+Lifecycle:
+  Boot → battery check → splash → quiet GPS acquisition → display on →
+  main loop → soak / deep sleep
 
-Button (IO0):
-  Short press: next page
-  Long press (1.5s): page action (unit toggle, trip reset, etc.)
-  Very long press (3s): shutdown to deep sleep
+Buttons:
+  Right (IO0)   short: next page        hold 1.5 s: page action
+                (units / compass cal / trip reset / clock style)
+  Left (IO40)   short: previous page    hold 1.5 s: GPS soak (USB only)
+  Both held 3 s: shut down to deep sleep (right button wakes)
 """
 
 import gc
@@ -106,7 +108,7 @@ BATT_SAMPLES = 32             # per-read average; HALF the 66 reads the
                               # 2026-08-15 anti-jitter workaround used
 SHORT_PRESS_MAX_MS = 600
 LONG_PRESS_MS = 1500
-SHUTDOWN_PRESS_MS = 5000
+SHUTDOWN_BOTH_S = 3.0         # both buttons held this long -> deep sleep
 DISPLAY_UPDATE_HZ = 5.0       # default display tick; pages can override (update_hz)
 
 # --- Page-transition fade (cosmetic) ----------------------------------------
@@ -629,6 +631,82 @@ def gps_soak(i2c, gps, bl, btn_boot, btn_left, sleep_after_s=None,
 # ---------------------------------------------------------------------------
 # Shutdown to deep sleep
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Boot splash: logo fade in/out, then a warning that the screen goes dark
+# while the GPS acquires (the dot clock blocks acquisition, erratum 1).
+# Any button press skips it. About 6 s in total.
+# ---------------------------------------------------------------------------
+SPLASH_LOGO_PATH = "dials/splash_logo.bmp"
+SPLASH_FADE_S = 0.5
+SPLASH_LOGO_HOLD_S = 1.5
+SPLASH_WARN_HOLD_S = 3.0
+
+
+def show_splash(i2c, bl, buttons):
+    from gauge_renderer import _load_indexed_bmp_to_ram
+    from g1_font import AALabel, load_font
+
+    def wait(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if any(not b.value for b in buttons):
+                return False
+            time.sleep(0.02)
+        return True
+
+    bl.off()
+    try:
+        display, _ = bring_up_display(i2c)
+    except Exception as e:
+        print("[SPLASH] display bring-up failed: {!r}".format(e))
+        return
+    logo = displayio.Group()
+    try:
+        art = _load_indexed_bmp_to_ram(SPLASH_LOGO_PATH)
+    except OSError as e:
+        art = None
+        print("[SPLASH] logo missing: {!r}".format(e))
+    if art is not None:
+        logo.append(displayio.TileGrid(art[0], pixel_shader=art[1]))
+    warn = displayio.Group()
+    for text, size, color, y in (("SEARCHING FOR GPS", 28, 0xFFFFFF, 200),
+                                 ("The screen stays dark", 18, 0x888888, 250),
+                                 ("until satellites are found.", 18, 0x888888, 276),
+                                 ("Usually under a minute.", 18, 0x888888, 316)):
+        warn.append(AALabel(load_font(size), text=text, color=color,
+                            anchor_point=(0.5, 0.5), anchored_position=(240, y)))
+    try:
+        display.root_group = logo
+        display.refresh()
+        bl.fade_to(1.0, SPLASH_FADE_S)
+        if wait(SPLASH_LOGO_HOLD_S):
+            bl.fade_to(0.0, SPLASH_FADE_S)
+            display.root_group = warn
+            display.refresh()
+            bl.fade_to(1.0, SPLASH_FADE_S)
+            wait(SPLASH_WARN_HOLD_S)
+        bl.fade_to(0.0, SPLASH_FADE_S)
+    finally:
+        # Panel off and asleep BEFORE the dot clock stops. Releasing a live
+        # panel left it showing a stale/undriven frame, which flashed when the
+        # acquisition glow came on (seen as a blink at the end of the fade).
+        try:
+            from benchmoto_g1_display import IOExpanderSPI
+            spi = IOExpanderSPI(i2c)
+            spi.begin()
+            spi.write_command(0x28, b"")  # Display OFF
+            time.sleep(0.05)
+            spi.write_command(0x10, b"")  # Sleep IN
+            time.sleep(0.12)
+        except Exception as e:
+            print("[SPLASH] panel sleep skipped: {!r}".format(e))
+        release_display()
+        # Don't let a skip press fall through into the acquisition loop.
+        while any(not b.value for b in buttons):
+            time.sleep(0.02)
+    print("[SPLASH] done")
+
+
 def shutdown_to_deep_sleep(i2c, gps=None):
     """Power down all peripherals and enter deep sleep. Wake on IO0."""
     print("[PWR] Shutting down...")
@@ -932,6 +1010,11 @@ def main():
     btn = digitalio.DigitalInOut(microcontroller.pin.GPIO0)
     btn.direction = digitalio.Direction.INPUT
     btn.pull = digitalio.Pull.UP
+    _btn_l = digitalio.DigitalInOut(microcontroller.pin.GPIO40)
+    _btn_l.direction = digitalio.Direction.INPUT
+    _btn_l.pull = digitalio.Pull.UP
+    show_splash(i2c, bl, (btn, _btn_l))
+    bl.brightness = 0.3     # dim glow while acquiring
 
     if gps._uart is not None:
         print("[GPS] Acquiring (display off)...")
@@ -965,22 +1048,23 @@ def main():
                         print("[GPS] Dropped — resetting hold")
                     good_since = None
 
-            # Shutdown during acquisition
-            if not btn.value:
+            # Shutdown during acquisition: both buttons held.
+            if not btn.value and not _btn_l.value:
                 if press_start_acq is None:
                     press_start_acq = now
-                elif (now - press_start_acq) * 1000 > SHUTDOWN_PRESS_MS:
+                elif now - press_start_acq >= SHUTDOWN_BOTH_S:
                     btn.deinit()
+                    _btn_l.deinit()
                     vbat_sampler.deinit()
                     bl.deinit()
                     shutdown_to_deep_sleep(i2c, gps)
                     return
             else:
                 press_start_acq = None
-
             time.sleep(0.02)
 
     btn.deinit()
+    _btn_l.deinit()
 
     # --- Phase 2: Display ON + Gauge UI ---
     print("[DISP] Bringing up display...")
@@ -1015,7 +1099,19 @@ def main():
         ClockPage(utc_offset=saved_utc),
         GPSPage(),
     ]
+    # Build every page now, while the heap is unfragmented. Pages used to
+    # build on first visit; the compass needs one contiguous 230 KB block,
+    # and after a while on other pages no free piece was big enough
+    # (MemoryError on the Speed -> Compass switch, 2026-12-26, with
+    # ~3.9 MB free in total).
+    gc.collect()
+    for _p in pages:
+        _p.group
+    gc.collect()
+    print("[MEM] pages built, free {} bytes".format(gc.mem_free()))
     pm = PageManager(display, pages)
+    r_start = l_start = both_start = None   # button press state
+    r_handled = l_handled = False
     if saved_page < len(pages):
         pm.set_page(saved_page)
 
@@ -1065,7 +1161,6 @@ def main():
     btn_left = digitalio.DigitalInOut(microcontroller.pin.GPIO40)
     btn_left.direction = digitalio.Direction.INPUT
     btn_left.pull = digitalio.Pull.UP
-    left_press_start = None
 
     next_gps_drain = time.monotonic()
     next_display = time.monotonic()
@@ -1076,8 +1171,6 @@ def main():
     _last_trip_sig = _trip_sig(state)  # what NVM already holds
     was_moving = False
     stopped_since = None
-    press_start = None
-    press_handled = False
     trip_last_pos = None
     trip_last_time = None   # monotonic time of last accepted position sample
     trip_pending_m = 0.0    # distance held while the motion gate confirms
@@ -1356,97 +1449,108 @@ def main():
             next_trip_save = now + TRIP_SAVE_INTERVAL_S
             continue
 
-        # --- LEFT button (IO40): enter GPS soak, USB only ---
-        if not btn_left.value:
+        # --- Buttons ---------------------------------------------------
+        # Right (IO0):  short = next page, hold 1.5 s = page action.
+        # Left (IO40):  short = previous page, hold 1.5 s = GPS soak (USB).
+        # Both held SHUTDOWN_BOTH_S = deep sleep. While both are down,
+        # neither button's own action fires.
+        r_down = not btn.value
+        l_down = not btn_left.value
+        if r_down or l_down:
             last_active = now  # button activity resets the idle clock
-            if left_press_start is None:
-                left_press_start = now
-        else:
-            if left_press_start is not None:
-                held_ms = (now - left_press_start) * 1000
-                left_press_start = None
-                if held_ms > 50:
-                    # Read USB fresh rather than trusting state.usb_connected,
-                    # which is only 0.2 Hz. Someone who plugs in and immediately
-                    # presses LEFT would otherwise be told there is no USB.
-                    try:
-                        _chg, state.usb_connected = charge_state(i2c, state.battery_voltage)
-                    except Exception:
-                        pass
-                    if not state.usb_connected:
-                        # Gated on USB by request. Battery-only soak would burn
-                        # the cell for a benefit the user cannot see.
-                        print("[SOAK] LEFT pressed but no USB — ignoring")
-                    else:
-                        reason = gps_soak(i2c, gps, bl, btn, btn_left)
+        if r_down and l_down:
+            if both_start is None:
+                both_start = now
+                print("[BTN] both held")
+            # Cancel any single-button action for this press.
+            r_handled = l_handled = True
+            if now - both_start >= SHUTDOWN_BOTH_S:
+                print("[PWR] Shutdown (both buttons {:.0f}s)".format(
+                    SHUTDOWN_BOTH_S))
+                save_all(state, pm, units, "shutdown")
+                btn.deinit()
+                btn_left.deinit()
+                vbat_sampler.deinit()
+                bl.deinit()
+                shutdown_to_deep_sleep(i2c, gps)
+                return
+        elif not (r_down or l_down):
+            both_start = None
 
-                        # Rebuild the display: the soak released it to stop the
-                        # dot clock, so the old object is defunct.
-                        print("[SOAK] Resuming ({}), re-initialising display".format(
-                            reason))
-                        display, _base_group = bring_up_display(i2c)
-                        pm.rebind_display(display)
-                        state._display = display
-                        bl.full()
+        # Right button
+        if r_down:
+            if r_start is None:
+                r_start = now
+                r_handled = False
+            elif not r_handled and not l_down and \
+                    (now - r_start) * 1000 >= LONG_PRESS_MS:
+                print("[BTN] Long press on page '{}'".format(pm.current_page.name))
+                pm.on_long_press(state)
+                r_handled = True
+                # Whatever the action changed (unit toggle, trip reset, mag
+                # cal) is flushed inside a short backlight dip, which hides the
+                # one-frame slip and reads as press feedback.
+                masked_save(bl, state, pm, units, "long-press")
+        elif r_start is not None:
+            held_ms = (now - r_start) * 1000
+            if not r_handled and 50 < held_ms < SHORT_PRESS_MAX_MS:
+                switch_page_faded(pm, bl, state, pm.next_page, units)
+                next_display = time.monotonic() + (1.0 / getattr(
+                    pm.current_page, "update_hz", DISPLAY_UPDATE_HZ))
+            r_start = None
+            r_handled = False
 
-                        # Re-construct the sensors rather than hand-writing wake
-                        # registers -- their constructors do the full init, so
-                        # there is one code path for sensor setup, not two.
-                        mag = LIS3MDL(i2c)
-                        baro = BMP388Sensor(i2c)
-                        state.mag_available = mag.ok
-
-                        # Resync timers so nothing fires in a burst on resume.
-                        now = time.monotonic()
-                        next_gps_drain = now
-                        next_display = now
-                        next_batt_sample = now
-                        next_batt = now + LOW_BATT_CHECK_S
-                        next_trip_save = now + TRIP_SAVE_INTERVAL_S
-                        continue
-
-        # --- Button handling ---
-        if not btn.value:  # Pressed (active low)
-            last_active = now  # button activity resets the idle clock
-            if press_start is None:
-                press_start = now
-                press_handled = False
-            else:
-                held_ms = (now - press_start) * 1000
-                if held_ms >= SHUTDOWN_PRESS_MS:
-                    # 5s hold → always shutdown, regardless of page
-                    print("[PWR] Shutdown press (5s)")
-                    save_all(state, pm, units, "shutdown")
-                    btn.deinit()
-                    btn_left.deinit()
-                    vbat_sampler.deinit()
-                    bl.deinit()
-                    shutdown_to_deep_sleep(i2c, gps)
-                    return
-                elif held_ms >= LONG_PRESS_MS and not press_handled:
-                    # 1.5s hold → page-specific action (if any)
-                    print("[BTN] Long press on page '{}'".format(pm.current_page.name))
-                    pm.on_long_press(state)
-                    press_handled = True
-                    # Whatever the action changed (unit toggle, trip reset,
-                    # mag cal) is flushed inside a short backlight dip, which
-                    # hides the one-frame slip and reads as press feedback.
-                    masked_save(bl, state, pm, units, "long-press")
-        else:
-            if press_start is not None:
-                held_ms = (now - press_start) * 1000
-                if not press_handled and held_ms < SHORT_PRESS_MAX_MS and held_ms > 50:
-                    # Short press → next page, with a cosmetic backlight fade
-                    # around the switch (does not mask the residual twitch).
-                    switch_page_faded(pm, bl, state, pm.next_page, units)
-                    # Page/units/trip were flushed inside the dark part of the
-                    # transition (see switch_page_faded).
-                    # Resync the display timer so the masked refresh we just did
-                    # doesn't immediately fire another one.
-                    next_display = time.monotonic() + (1.0 / getattr(pm.current_page, "update_hz", DISPLAY_UPDATE_HZ))
-                press_start = None
-                press_handled = False
-
+        # Left button
+        if l_down:
+            if l_start is None:
+                l_start = now
+                l_handled = False
+            elif not l_handled and not r_down and \
+                    (now - l_start) * 1000 >= LONG_PRESS_MS:
+                l_handled = True
+                # Read USB fresh rather than trusting state.usb_connected,
+                # which is only updated at the battery sample rate.
+                try:
+                    _chg, state.usb_connected = charge_state(i2c, state.battery_voltage)
+                except Exception:
+                    pass
+                if not state.usb_connected:
+                    # Gated on USB: a battery-only soak would burn the cell for
+                    # a benefit the rider cannot see.
+                    print("[SOAK] LEFT held but no USB — ignoring")
+                else:
+                    reason = gps_soak(i2c, gps, bl, btn, btn_left)
+                    # Rebuild the display: the soak released it to stop the
+                    # dot clock, so the old object is defunct.
+                    print("[SOAK] Resuming ({}), re-initialising display".format(
+                        reason))
+                    display, _base_group = bring_up_display(i2c)
+                    pm.rebind_display(display)
+                    state._display = display
+                    bl.full()
+                    # Re-construct the sensors: their constructors do the full
+                    # init, so there is one code path for sensor setup.
+                    mag = LIS3MDL(i2c)
+                    baro = BMP388Sensor(i2c)
+                    state.mag_available = mag.ok
+                    # Resync timers so nothing fires in a burst on resume.
+                    now = time.monotonic()
+                    next_gps_drain = now
+                    next_display = now
+                    next_batt_sample = now
+                    next_batt = now + LOW_BATT_CHECK_S
+                    next_trip_save = now + TRIP_SAVE_INTERVAL_S
+                    l_start = r_start = both_start = None
+                    l_handled = r_handled = False
+                    continue
+        elif l_start is not None:
+            held_ms = (now - l_start) * 1000
+            if not l_handled and 50 < held_ms < SHORT_PRESS_MAX_MS:
+                switch_page_faded(pm, bl, state, pm.prev_page, units)
+                next_display = time.monotonic() + (1.0 / getattr(
+                    pm.current_page, "update_hz", DISPLAY_UPDATE_HZ))
+            l_start = None
+            l_handled = False
         time.sleep(0.01)  # ~100 Hz loop for responsive button + smooth needle
 
 

@@ -4,7 +4,8 @@ Open-source GPS instrument in a 63mm round puck. ESP32-S3, 2.1" sunlight-readabl
 480×480 display, GPS, barometer, magnetometer. Battery powered, magnetic tank mount.
 Runs CircuitPython.
 
-**▶ Demo video:** https://youtu.be/wC2YSeoY7uA
+**▶ Demo video:** https://youtu.be/VcNuyWUoykA
+**▶ Build video:** https://youtu.be/1qd5mH86OAs
 
 **PCB design files (schematic, PCB, BOM, gerbers):** https://oshwlab.com/jlcnak2a/project_sgxgcnrl
 **Enclosure on Printables:** https://www.printables.com/model/1841998
@@ -28,7 +29,7 @@ firmware/           CircuitPython firmware (MIT)
   g1_time.py        GPS UTC -> local time with US daylight saving
   g1_font.py        antialiased text (Barlow) for the text pages
   fonts/            Barlow Semi Condensed Bold glyph sheets (SIL OFL, see fonts/OFL.txt)
-  dials/            dial face and compass card bitmaps (swap these to restyle the gauge)
+  dials/            dial, compass card, clock face and splash bitmaps (swap to restyle)
 hardware/
   gpio_mapping.csv  authoritative pin map — read this before writing firmware
   3D/               enclosure STLs
@@ -107,26 +108,29 @@ before the backlight comes on — a silent dark screen.
 
 ## Using it
 
-**Startup.** The screen stays dark or dim for 10 seconds to a few minutes while the GPS
-gets a fix, because the display's pixel clock blocks GPS acquisition (erratum 1). Then
-the gauge lights up.
+**Startup.** The BenchMoto logo fades in and out, then a notice says the screen will stay
+dark while the GPS finds satellites. The screen then stays dark or dim for 10 seconds to a
+few minutes while the GPS gets a fix, because the display's pixel clock blocks GPS
+acquisition (erratum 1). After 7 minutes without a fix the UI comes up anyway. Either
+button skips the logo.
 
 **Pages:** speed, altitude and heading (a rotating compass card under a fixed arrow),
-trip, clock, GPS diagnostics.
+trip, clock (analog hands or digital), GPS diagnostics.
 
-**Right button (IO0):**
+**Buttons:**
 
-| Press | Action |
-|---|---|
-| Short | Next page |
-| Hold 1.5 s on Speed | Toggle mph / km/h |
-| Hold 1.5 s on Altitude & Heading | Compass calibration: tumble the gauge in all directions for 20 s |
-| Hold 1.5 s on Trip | Reset the trip |
-| Hold 5 s | Shut down to deep sleep (press to wake) |
+| Button | Short press | Hold 1.5 s |
+|---|---|---|
+| Right (IO0) | Next page | Page action (below) |
+| Left (IO40) | Previous page | GPS soak, on USB only |
+| Both, held 3 s | Shut down to deep sleep; the right button wakes it | |
 
-**Left button (IO40), on USB only:** start a GPS soak. The screen goes dark with a dim
-glow while the GPS keeps tracking satellites and refreshing its orbit data. Any button
-press, or unplugging, brings the screen back.
+Page actions on a right-button hold: Speed toggles mph / km/h; Altitude & Heading starts
+compass calibration (tumble the gauge in all directions for 20 s); Trip resets the trip;
+Clock switches between analog and digital (remembered across reboots).
+
+**GPS soak:** the screen goes dark with a dim glow while the GPS keeps tracking satellites
+and refreshing its orbit data. Any button press, or unplugging, brings the screen back.
 
 **Auto-sleep.** After 5 minutes with no movement or button press, the gauge soaks the
 same way. On battery it then goes to deep sleep 10 minutes later. On USB it keeps

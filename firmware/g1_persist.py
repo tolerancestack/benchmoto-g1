@@ -24,7 +24,9 @@ NVM Layout (v1):
   Byte 32:     Time marker (0xD5 = bytes 4-6 hold the STANDARD-time offset;
                US DST is applied on top by g1_time). Absent = legacy layout.
 
-Total: 33 bytes used of 8192 available.
+  Byte 33:     Clock style (0xA0 = analog hands, 0xA1 = digital; anything
+               else = default analog, so older layouts need no migration)
+Total: 34 bytes used of 8192 available.
 
 Design choices:
   - NVM over filesystem: NVM is atomic-write-safe (no FAT corruption on
@@ -42,8 +44,10 @@ import microcontroller
 _MAGIC = 0xB1
 _VERSION = 0x01
 _NVM = microcontroller.nvm
-_USED = 33  # bytes of the layout above
+_USED = 34  # bytes of the layout above
 _TIME_MARKER = 0xD5
+_CLOCK_ANALOG = 0xA0
+_CLOCK_DIGITAL = 0xA1
 
 # --- Deferred-write mode ---------------------------------------------------
 # On the ESP32-S3, CircuitPython implements EVERY nvm write (even one byte) as
@@ -108,6 +112,7 @@ def init_defaults():
     # Reserved
     _buf()[23:32] = b'\x00' * 9
     _buf()[32] = _TIME_MARKER
+    _buf()[33] = _CLOCK_ANALOG
 
 
 def ensure_initialized():
@@ -255,3 +260,17 @@ def set_mag_cal(offset_x, offset_y, offset_z=None):
 def clear_mag_cal():
     """Remove stored calibration (reverts to class defaults)."""
     _buf()[24:32] = b'\x00' * 8
+
+
+# --- Clock style ---
+
+def get_clock_style():
+    """Return 'analog' or 'digital' (default analog)."""
+    if not _valid():
+        return "analog"
+    return "digital" if _buf()[33] == _CLOCK_DIGITAL else "analog"
+
+
+def set_clock_style(style):
+    """Save clock style: 'analog' or 'digital'."""
+    _buf()[33] = _CLOCK_DIGITAL if style == "digital" else _CLOCK_ANALOG
