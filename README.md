@@ -41,16 +41,16 @@ hardware/
 
 **Non-PCBA parts:**
 
-| Part | Qty | Spec |
-|---|---|---|
-| Display | 1 | Newhaven NHD-2.1-480480AF-ASXP |
-| GPS antenna | 1 | Adafruit 2461 — 15mm passive ceramic patch, uFL |
-| Battery | 1 | 103450 1S LiPo, 2000mAh |
-| Heat-set inserts | 6 | M2 × 3L × 3.2mm OD brass |
-| SHCS | 4 | M2 × 16mm |
-| SHCS | 2 | M2 × 6mm |
-| Flat washer | 2 | M2 |
-| Magnets | 3 | 8mm dia × 3mm neodymium disc |
+| Part | Qty | Spec | Source |
+|---|---|---|---|
+| Display | 1 | Newhaven NHD-2.1-480480AF-ASXP | [Digi-Key 25724289](https://www.digikey.com/en/products/detail/newhaven-display-intl/NHD-2-1-480480AF-ASXP/25724289) |
+| GPS antenna | 1 | Adafruit 2461 — 15mm passive ceramic patch, uFL | [Digi-Key 7807991](https://www.digikey.com/en/products/detail/adafruit-industries-llc/2461/7807991) |
+| Battery | 1 | 103450 1S LiPo, 2000mAh | [Amazon](https://a.co/d/00aRtDlt) |
+| Heat-set inserts | 6 | M2 × 3L × 3.2mm OD brass | [AliExpress](https://www.aliexpress.us/item/3256806651793931.html) |
+| SHCS | 4 | M2 × 16mm | [Amazon kit](https://www.amazon.com/dp/B0DCKCN2WM) |
+| SHCS | 2 | M2 × 6mm | same kit |
+| Flat washer | 2 | M2 | same kit |
+| Magnets | 3 | 8mm dia × 3mm neodymium disc | [Amazon](https://a.co/d/0ed6jJsc) |
 
 **Printed parts:**
 
